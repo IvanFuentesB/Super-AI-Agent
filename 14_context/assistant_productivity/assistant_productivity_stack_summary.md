@@ -32,7 +32,26 @@ connectors, schedules routines, launches Ruflo, performs live actions, or
 touches accounts. Statusline installation and every credentialed connector
 remain manual future steps.
 
-## Validation evidence
+## Checking a proposed configuration
+
+From the repository root, use a previously verified build of the guard.
+
+```text
+assistant_productivity_guard --check --json --repo-root .
+```
+
+The guard reads the ten fixed examples under the selected root. It counts
+and fingerprints only the files that pass validation. Exit 0 requires all
+ten. Exit 1 means at least one file failed. Exit 2 means the arguments were
+invalid. A missing root argument never falls back to the current directory.
+
+The report uses fixed relative names, array indices and error categories.
+Duplicate keys, malformed controls, missing required collections and
+requests to activate live actions fail validation. Fingerprints help compare
+inputs across runs. They do not authenticate a publisher or grant permission.
+The check makes no claims about the running clients or their credentials.
+
+## Historical validation at 7847399
 
 - Ten example JSON configs parse and pass the Rust guard.
 - Focused Python productivity tests cover configs, prompts, routines, statusline
@@ -43,7 +62,7 @@ remain manual future steps.
   from a disposable writable worktree on this machine because Windows protects
   the Documents directory from generated-file writes.
 
-Final reproduced results:
+These counts predate the validator correction.
 
 - Rust workspace: 47 tests passed.
 - Productivity and intake tests: 23 tests passed.
