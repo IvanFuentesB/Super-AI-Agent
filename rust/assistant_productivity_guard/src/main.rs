@@ -157,6 +157,21 @@ fn string_lists(value: &Value, fields: &[&str]) -> bool {
     true
 }
 
+fn policy_lists(
+    value: &Value,
+    (allow, vocabulary): (&str, &[&str]),
+    (block, required): (&str, &[&str]),
+) -> bool {
+    let (Some(allowed), Some(blocked)) = (value[allow].as_array(), value[block].as_array()) else {
+        return false;
+    };
+    // A policy may grant fewer permissions. Every v1 exclusion must remain explicit.
+    string_lists(value, &[allow, block])
+        && allowed.iter().all(|item| item.as_str().is_some_and(|s| vocabulary.contains(&s)))
+        && blocked.len() == required.len()
+        && required.iter().all(|&name| blocked.iter().any(|item| item == name))
+}
+
 fn records(value: &Value, valid: fn(&Value) -> bool) -> bool {
     value.as_array().is_some_and(|items| {
         !items.is_empty() && items.iter().all(|item| text(&item["id"]) && valid(item))
@@ -185,13 +200,21 @@ fn valid_shape(value: &Value, name: &str) -> bool {
                 })),
         "hermes_productivity.example.json" => ("ghoti_hermes_productivity/1",
             value["execution_enabled"] == false && string_lists(value, &["sources"])
-                && string_lists(value, &["allowed_outputs", "blocked_outputs"])),
+                && policy_lists(value,
+                    ("allowed_outputs", &["status_summary", "memory_compression_proposal", "handoff_summary",
+                        "tool_digest", "next_action_report", "conflict_report"]),
+                    ("blocked_outputs", &["command_execution", "account_action", "provider_setup",
+                        "browser_control", "computer_use", "message_send"]))),
         "claude_code_productivity.example.json" => ("ghoti_claude_code_productivity/1",
             disabled(safety, &["global_config_write_allowed", "hooks_enabled",
                 "provider_calls_enabled", "account_actions_enabled"])
                 && text(&status["id"]) && status["manual_setup_required"] == true
                 && status["backup_required"] == true
-                && string_lists(status, &["supported_local_signals", "optional_sensitive_signals_disabled"])),
+                && policy_lists(status,
+                    ("supported_local_signals", &["model", "git_branch", "git_status", "context_usage",
+                        "session_usage", "weekly_usage", "reset_timers", "token_counts", "thinking_effort"]),
+                    ("optional_sensitive_signals_disabled", &["claude_account_email", "usage_api",
+                        "extra_usage_remaining"]))),
         "chatgpt_cowork_productivity.example.json" => ("ghoti_chatgpt_cowork_productivity/1",
             string_lists(value, &["desired_future_connectors"]) && string_lists(value, &["artifacts"])
                 && records(&value["current_operator_reported_connectors"], |item| {
@@ -204,17 +227,25 @@ fn valid_shape(value: &Value, name: &str) -> bool {
         "ruflo_productivity.example.json" => ("ghoti_ruflo_productivity/1",
             value["syntax_uncertain"] == true && value["path_tracked_by_git"].is_boolean()
                 && value["path_present_in_operator_primary_worktree"].is_boolean()
-                && string_lists(value, &["safe_use_now", "blocked_use"])),
+                && policy_lists(value,
+                    ("safe_use_now", &["read documentation", "inspect plans", "draft task decomposition",
+                        "review handoff proposals"]),
+                    ("blocked_use", &["open_ended_swarm", "live_agent_launch", "mcp_setup",
+                        "hooks_enablement", "account_actions", "auto_submit"]))),
         "claude_code_skills.example.json" => ("ghoti_claude_code_skills_productivity/1",
             disabled(safety, &["global_install_allowed", "hooks_enabled", "unknown_sources_executed"])
                 && records(&value["skills"], |item| text(&item["status"]) && string_lists(item, &["members"]))),
-        "codex_mcp_strategy.example.json" | "hermes_mcp_strategy.example.json" => {
-            let codex = name == "codex_mcp_strategy.example.json";
-            let schema = if codex { "ghoti_codex_mcp_strategy/1" } else { "ghoti_hermes_mcp_strategy/1" };
-            (schema, (!codex || value["native_mcp_assumed"] == false)
-                && value["credentialed_connectors_enabled"] == false
-                && string_lists(value, &["allowed", "blocked"]))
-        }
+        "codex_mcp_strategy.example.json" => ("ghoti_codex_mcp_strategy/1",
+            disabled(value, &["native_mcp_assumed", "credentialed_connectors_enabled"])
+                && policy_lists(value,
+                    ("allowed", &["read_repo_context", "read_pr_metadata", "read_test_results",
+                        "write_repo_local_audit_report"]),
+                    ("blocked", &["account_action", "message_send", "payment", "browser_control", "computer_use"]))),
+        "hermes_mcp_strategy.example.json" => ("ghoti_hermes_mcp_strategy/1",
+            value["credentialed_connectors_enabled"] == false
+                && policy_lists(value,
+                    ("allowed", &["read_status", "read_memory", "read_handoffs", "summarize"]),
+                    ("blocked", &["execute", "account_action", "message_send", "provider_setup", "browser_control"]))),
         "chatgpt_cowork_connectors.example.json" => ("ghoti_chatgpt_cowork_connectors/1",
             records(&value["connectors"], |item| connector(item) && read_only_mode(&item["mode"]))),
         _ => return false,
@@ -523,6 +554,71 @@ mod tests {
         let mut data = load(Path::new("../.."), file).unwrap();
         data["allowed_outputs"][0] = data["blocked_outputs"][0].clone();
         assert!(!accepted(file, &data));
+    }
+
+    const POLICY_LISTS: &[(&str, &str, &str)] = &[
+        ("23_configs/assistant_productivity/hermes_productivity.example.json", "/allowed_outputs", "/blocked_outputs"),
+        ("23_configs/assistant_productivity/ruflo_productivity.example.json", "/safe_use_now", "/blocked_use"),
+        ("23_configs/assistant_productivity/claude_code_productivity.example.json",
+            "/statusline/supported_local_signals", "/statusline/optional_sensitive_signals_disabled"),
+        ("23_configs/mcp/codex_mcp_strategy.example.json", "/allowed", "/blocked"),
+        ("23_configs/mcp/hermes_mcp_strategy.example.json", "/allowed", "/blocked"),
+    ];
+
+    #[test]
+    fn mandatory_exclusions_cannot_be_removed_or_moved() {
+        let (mut removed, mut moved) = (0, 0);
+        for &(file, allow, block) in POLICY_LISTS {
+            let original = load(Path::new("../.."), file).unwrap();
+            for index in 0..original.pointer(block).unwrap().as_array().unwrap().len() {
+                let mut data = original.clone();
+                let denied = data.pointer_mut(block).unwrap().as_array_mut().unwrap().remove(index);
+                removed += usize::from(accepted(file, &data));
+                data.pointer_mut(allow).unwrap().as_array_mut().unwrap().push(denied);
+                moved += usize::from(accepted(file, &data));
+            }
+        }
+        assert_eq!((removed, moved), (0, 0), "accepted removals and moves");
+    }
+
+    #[test]
+    fn permissions_require_exact_policy_specific_spellings() {
+        let mut unexpected = 0;
+        for &(file, allow, block) in POLICY_LISTS {
+            let original = load(Path::new("../.."), file).unwrap();
+            let foreign = if file.ends_with("hermes_mcp_strategy.example.json") {
+                "read_repo_context"
+            } else {
+                "read_status"
+            };
+            for list in [allow, block] {
+                let first = original.pointer(list).unwrap()[0].as_str().unwrap();
+                for bad in [format!(" {first}"), first.to_uppercase(), "unknown_permission".into(), foreign.into()] {
+                    let mut data = original.clone();
+                    data.pointer_mut(list).unwrap()[0] = json!(bad);
+                    unexpected += usize::from(accepted(file, &data));
+                }
+            }
+        }
+        assert_eq!(unexpected, 0, "accepted ambiguous or unknown permissions");
+    }
+
+    #[test]
+    fn policy_lists_can_be_reordered_but_not_emptied_or_duplicated() {
+        for &(file, allow, block) in POLICY_LISTS {
+            let mut data = load(Path::new("../.."), file).unwrap();
+            for list in [allow, block] {
+                data.pointer_mut(list).unwrap().as_array_mut().unwrap().reverse();
+                assert!(accepted(file, &data));
+                let mut invalid = data.clone();
+                *invalid.pointer_mut(list).unwrap() = json!([]);
+                assert!(!accepted(file, &invalid));
+                let first = data.pointer(list).unwrap()[0].clone();
+                data.pointer_mut(list).unwrap().as_array_mut().unwrap().push(first);
+                assert!(!accepted(file, &data));
+                data.pointer_mut(list).unwrap().as_array_mut().unwrap().pop();
+            }
+        }
     }
 
     #[test]

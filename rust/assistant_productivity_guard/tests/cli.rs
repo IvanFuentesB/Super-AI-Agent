@@ -72,5 +72,18 @@ fn only_successful_inputs_count_and_diagnostics_are_relative() {
         assert_eq!(report["blocker_count"], findings.len());
         assert!(findings.iter().all(|f| f["location"].as_str().unwrap().starts_with("23_configs/")));
     }
-    fs::remove_dir_all(root).unwrap();
+    let policy = "23_configs/assistant_productivity/hermes_productivity.example.json";
+    let mut data: Value = serde_json::from_slice(&fs::read(Path::new("../..").join(policy)).unwrap()).unwrap();
+    let moved = data["blocked_outputs"].as_array_mut().unwrap().remove(0);
+    data["allowed_outputs"].as_array_mut().unwrap().push(moved);
+    fs::write(root.join(policy), data.to_string()).unwrap();
+    let report = check(&args, 1);
+    fs::remove_file(root.join(policy)).unwrap();
+    fs::remove_file(&path).unwrap();
+    fs::remove_dir(path.parent().unwrap()).unwrap();
+    fs::remove_dir(root.join("23_configs")).unwrap();
+    fs::remove_dir(root).unwrap();
+    assert_eq!(report["validated_file_count"], 0);
+    assert!(report["fingerprints"].get(policy).is_none());
+    assert!(report["findings"].as_array().unwrap().iter().any(|f| f["location"] == policy));
 }
