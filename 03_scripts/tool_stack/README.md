@@ -1,9 +1,8 @@
 # Ghoti Acceleration Tool Stack
 
-Local, safe tooling to make future Ghoti work faster. One CLI composes
-detection, safe-install planning, MCP templates, skills registry, and repo
-intake. Nothing here installs unknown repos, enables live accounts, or stores
-secrets.
+The CLI checks local tool availability, validates shipped MCP templates and
+plans manual setup. Choose one primary action per invocation. Conflicting
+actions exit with code 2 before dispatch. Use `--json` for machine-readable results.
 
 ## CLI
 
@@ -11,20 +10,43 @@ secrets.
 python 03_scripts/tool_stack/ghoti_tool_stack.py --status --json
 python 03_scripts/tool_stack/ghoti_tool_stack.py --check --json
 python 03_scripts/tool_stack/ghoti_tool_stack.py --install-safe --dry-run --json
-python 03_scripts/tool_stack/ghoti_tool_stack.py --install-safe --apply --json
-python 03_scripts/tool_stack/ghoti_tool_stack.py --write-mcp-templates --json
-python 03_scripts/tool_stack/ghoti_tool_stack.py --write-skills-templates --json
-python 03_scripts/tool_stack/ghoti_tool_stack.py --repo-intake <repo> --dry-run --json
+python 03_scripts/tool_stack/ghoti_tool_stack.py --repo-intake example/repo --dry-run --json
 ```
 
-## Safety posture
+## What the checks cover
 
-- Dry-run is the default; `--install-safe` reports manual hints and never
-  auto-installs or starts services.
-- MCP templates are written `enabled:false` with env-var names only (no values).
-- Repo intake dry-run never clones; `--apply` shallow-clones into a gitignored
-  sandbox and only collects metadata - it never runs repo code.
-- No secrets, no live account actions, no browser/computer-use.
+- Status, check and install planning use PATH lookup only. The legacy
+  `installed_safe_tools` field lists names found on PATH. Versions and
+  `secrets_in_repo` are `null`. Installed-tool safety and existing account
+  state are unknown. Action flags describe only this invocation.
+- These commands require the exact JSON template set defined in
+  `mcp_config_writer.py`. Each document must match its shipped definition,
+  including literal `enabled: false` and `manual_setup_required: true`.
+  Missing, unreadable, malformed, duplicate-key, changed or extra JSON files
+  fail the check. `mcp_templates_ready` counts verified templates.
+- Guard status defaults to `not_requested`. To opt in, pass
+  `--guard-sha256 SHA256` to `--status` or `--check` with the independently
+  verified 64-character hexadecimal hash of `rust/target/release/tool_stack_guard` (Windows
+  uses `tool_stack_guard.exe`). Only that release binary can run, with
+  `--check --json`. A missing binary, hash mismatch, failed report or nonzero
+  exit makes the overall command fail. The CLI never builds the Guard or
+  searches for a substitute.
+- An `available` Guard verdict requires exactly four FNV fingerprints,
+  `registry`, `mcp`, `mcp_templates` and `skills`, each with 16 lowercase
+  hexadecimal digits. The report must also declare `network_used: false`,
+  `writes_files: false` and `default_deny: true` as JSON booleans.
+
+## Explicit actions
+
+- `--dry-run` wins over `--apply`, snapshot and template writes, and Guard
+  execution. A requested Guard then reports `skipped_dry_run`.
+- `--status --write-snapshot` writes the acceleration status JSON and Markdown.
+  `--install-safe --write-snapshot` writes `14_context/tool_stack/installed_tools.json`.
+  Install planning gives manual hints even with `--apply`.
+- `--write-mcp-templates` writes disabled templates with environment variable
+  names. `--write-skills-templates` writes the repo-local skills registry.
+- `--repo-intake example/repo` previews the target. Adding `--apply` requests
+  a shallow clone into the gitignored sandbox and a static inspection report.
 
 ## Files
 

@@ -121,10 +121,10 @@ fn scan_secrets_and_paths(value: &Value, where_: &str, out: &mut Vec<Finding>) {
 
 fn validate_registry(v: &Value, out: &mut Vec<Finding>) {
     let tools = match v.get("tools").and_then(|t| t.as_array()) {
-        Some(t) => t,
-        None => {
+        Some(t) if !t.is_empty() => t,
+        _ => {
             out.push(finding("blocker", "registry_shape", "tool_registry",
-                "missing tools array".to_string()));
+                "expected a nonempty tools array".to_string()));
             return;
         }
     };
@@ -138,8 +138,10 @@ fn validate_registry(v: &Value, out: &mut Vec<Finding>) {
             }
         }
         let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
-        if !id.is_empty() && !ids.insert(id.to_string()) {
-            out.push(finding("blocker", "duplicate_id", &loc, format!("duplicate id {id}")));
+        if id.trim().is_empty() {
+            out.push(finding("blocker", "missing_field", &loc, "missing id".into()));
+        } else if !ids.insert(id.to_string()) {
+            out.push(finding("blocker", "duplicate_id", &loc, "duplicate tool id".into()));
         }
         check_enum(t, "priority", PRIORITIES, &loc, out);
         check_enum(t, "category", CATEGORIES, &loc, out);
@@ -154,18 +156,18 @@ fn validate_registry(v: &Value, out: &mut Vec<Finding>) {
             let next = t.get("next_action").and_then(|x| x.as_str()).unwrap_or("");
             if owner.is_empty() {
                 out.push(finding("blocker", "p0_missing_owner", &loc,
-                    format!("P0 {id} has no owner")));
+                    "P0 tool has no owner".into()));
             }
             if next.trim().is_empty() {
                 out.push(finding("blocker", "p0_missing_next_action", &loc,
-                    format!("P0 {id} has no next_action")));
+                    "P0 tool has no next_action".into()));
             }
         }
         if priority == "reject" {
             let notes = t.get("notes").and_then(|x| x.as_str()).unwrap_or("").to_ascii_lowercase();
             if !notes.contains("reason") {
                 out.push(finding("blocker", "reject_without_reason", &loc,
-                    format!("reject {id} has no reason in notes")));
+                    "rejected tool has no reason in notes".into()));
             }
         }
         scan_secrets_and_paths(t, &loc, out);
@@ -173,21 +175,29 @@ fn validate_registry(v: &Value, out: &mut Vec<Finding>) {
 }
 
 fn check_enum(obj: &Value, field: &str, allowed: &[&str], loc: &str, out: &mut Vec<Finding>) {
-    if let Some(val) = obj.get(field).and_then(|x| x.as_str()) {
-        if !allowed.contains(&val) {
-            out.push(finding("blocker", "invalid_enum", loc,
-                format!("{field}={val} not in allowed set")));
-        }
+    if !obj.get(field).and_then(Value::as_str).is_some_and(|v| allowed.contains(&v)) {
+        out.push(finding("blocker", "invalid_enum", loc, format!("{field} not in allowed set")));
     }
 }
 
-fn validate_mcp(v: &Value, out: &mut Vec<Finding>) {
-    // Summary index: must assert all_disabled true and list connectors.
-    if let Some(false) = v.get("all_disabled").and_then(|x| x.as_bool()) {
+fn validate_mcp(v: &Value, out: &mut Vec<Finding>) -> BTreeSet<String> {
+    if v.get("all_disabled").and_then(Value::as_bool) != Some(true) {
         out.push(finding("blocker", "mcp_not_all_disabled", "mcp_connectors",
-            "all_disabled must be true".to_string()));
+            "all_disabled must be true".into()));
+    }
+    let mut ids = BTreeSet::new();
+    let connectors = v.get("connectors").and_then(Value::as_array);
+    if !connectors.is_some_and(|items| !items.is_empty() && items.iter().all(|item| {
+        item.as_str().is_some_and(|id| {
+            !id.is_empty() && id.bytes().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+                && ids.insert(id.to_owned())
+        })
+    })) {
+        out.push(finding("blocker", "mcp_shape", "mcp_connectors",
+            "expected unique connector ids".into()));
     }
     scan_secrets_and_paths(v, "mcp_connectors", out);
+    ids
 }
 
 fn validate_mcp_template(v: &Value, name: &str, out: &mut Vec<Finding>) {
@@ -199,36 +209,97 @@ fn validate_mcp_template(v: &Value, name: &str, out: &mut Vec<Finding>) {
 }
 
 fn validate_skills(v: &Value, out: &mut Vec<Finding>) {
-    let agents = match v.get("agents").and_then(|a| a.as_object()) {
-        Some(a) => a,
-        None => {
-            out.push(finding("blocker", "skills_shape", "skills_registry",
-                "missing agents object".to_string()));
-            return;
-        }
+    let Some(agents) = v.get("agents").and_then(Value::as_object).filter(|a| !a.is_empty()) else {
+        out.push(finding("blocker", "skills_shape", "skills_registry",
+            "expected nonempty agents object".into()));
+        return;
     };
-    for (agent, items) in agents {
-        if let Some(arr) = items.as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                let loc = format!("skills_registry.{agent}[{i}]");
-                if item.get("manual_required").and_then(|x| x.as_bool()).is_none() {
-                    out.push(finding("blocker", "skill_missing_field", &loc,
-                        "missing manual_required".to_string()));
-                }
-                if item.get("enabled").and_then(|x| x.as_bool()) != Some(false) {
-                    out.push(finding("warning", "skill_enabled", &loc,
-                        "skill should be enabled:false until installed".to_string()));
-                }
+    let mut count = 0usize;
+    for (n, (agent, items)) in agents.iter().enumerate() {
+        let Some(arr) = items.as_array().filter(|a| !a.is_empty()) else {
+            out.push(finding("blocker", "skills_shape", "skills_registry",
+                "expected a nonempty skills list per agent".into()));
+            continue;
+        };
+        count += arr.len();
+        let mut ids = BTreeSet::new();
+        for (i, item) in arr.iter().enumerate() {
+            let loc = format!("skills_registry.agents[{n}][{i}]");
+            if !item.get("id").and_then(Value::as_str).is_some_and(|id| !id.trim().is_empty() && ids.insert(id))
+                || agent.trim().is_empty()
+                || item.get("agent").is_some_and(|a| a.as_str() != Some(agent.as_str()))
+                || item.get("manual_required").and_then(Value::as_bool).is_none()
+                || item.get("enabled").and_then(Value::as_bool).is_none()
+            {
+                out.push(finding("blocker", "skill_missing_field", &loc,
+                    "invalid skill identity or flags".into()));
+            } else if item["enabled"] == true {
+                out.push(finding("warning", "skill_enabled", &loc,
+                    "skill should be enabled:false until installed".into()));
             }
+        }
+    }
+    for (key, actual) in [("agent_count", agents.len()), ("skill_count", count)] {
+        if v.get(key).is_some_and(|val| val.as_u64() != Some(actual as u64)) {
+            out.push(finding("blocker", "skills_count", "skills_registry", format!("inconsistent {key}")));
         }
     }
     scan_secrets_and_paths(v, "skills_registry", out);
 }
 
+fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("missing or inaccessible input ({})", e.kind()))?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return Err("unexpected reparse point".into());
+        }
+    }
+    if (directory && !meta.is_dir()) || (!directory && !meta.is_file()) {
+        return Err("unexpected input type".into());
+    }
+    Ok(())
+}
+
 fn load(path: &Path) -> Result<Value, String> {
-    let body = fs::read_to_string(path)
-        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-    serde_json::from_str(&body).map_err(|e| format!("malformed JSON in {}: {e}", path.display()))
+    check_kind(path, false)?;
+    let body = fs::read_to_string(path).map_err(|e| format!("cannot read input ({})", e.kind()))?;
+    serde_json::from_str(&body)
+        .map_err(|e| format!("malformed JSON at line {}, column {}", e.line(), e.column()))
+}
+
+fn check_templates(dir: &Path, expected: Option<&BTreeSet<String>>, out: &mut Vec<Finding>) -> Result<String, String> {
+    check_kind(dir, true)?;
+    // A partial listing cannot prove the disabled state of every connector.
+    let mut paths: Vec<PathBuf> = fs::read_dir(dir)
+        .and_then(|entries| entries.map(|e| e.map(|entry| entry.path())).collect())
+        .map_err(|e| format!("cannot enumerate templates ({})", e.kind()))?;
+    paths.sort();
+    let mut combined = String::new();
+    let mut seen = BTreeSet::new();
+    for path in paths {
+        if !path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("json")) {
+            continue;
+        }
+        let v = load(&path)?;
+        if let Some(ids) = expected {
+            let id = path.file_name().and_then(|n| n.to_str())
+                .and_then(|n| n.strip_suffix(".template.json")).ok_or("unexpected template filename")?;
+            let config = v.get("config_path_placeholder").and_then(Value::as_str)
+                .and_then(|value| value.split_whitespace().next());
+            if !ids.contains(id) || !seen.insert(id.to_owned())
+                || config != Some(format!("23_configs/mcp/{id}.json").as_str()) {
+                return Err("template does not match the connector index".into());
+            }
+        }
+        validate_mcp_template(&v, "mcp_templates", out);
+        combined.push_str(&canonical(&v));
+    }
+    if combined.is_empty() || expected.is_some_and(|ids| ids != &seen) {
+        return Err("empty or incomplete connector template set".into());
+    }
+    Ok(fnv1a64(combined.as_bytes()))
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
@@ -244,7 +315,17 @@ fn print_error(msg: String) -> i32 {
 }
 
 fn run(args: &[String]) -> i32 {
-    let json_out = args.iter().any(|a| a == "--json");
+    let mut flags = BTreeSet::new();
+    let mut options = args.iter();
+    while let Some(flag) = options.next() {
+        match flag.as_str() {
+            "--check" | "--json" => continue,
+            "--registry" | "--mcp" | "--mcp-dir" | "--skills"
+                if flags.insert(flag)
+                    && options.next().is_some_and(|v| !v.is_empty() && !v.starts_with("--")) => (),
+            _ => return print_error("unknown, duplicate or incomplete option".into()),
+        }
+    }
     let mut findings: Vec<Finding> = Vec::new();
     let mut fingerprints: BTreeMap<String, String> = BTreeMap::new();
 
@@ -276,50 +357,29 @@ fn run(args: &[String]) -> i32 {
             Err(e) => return print_error(e), // fail closed on malformed JSON
         }
     }
+    let mut expected = None;
     if let Some(p) = &mcp {
-        if Path::new(p).is_file() {
-            match load(Path::new(p)) {
-                Ok(v) => {
-                    validate_mcp(&v, &mut findings);
-                    fingerprints.insert("mcp".to_string(), fingerprint(&v));
-                }
-                Err(e) => return print_error(e),
+        match load(Path::new(p)) {
+            Ok(v) => {
+                expected = Some(validate_mcp(&v, &mut findings));
+                fingerprints.insert("mcp".to_string(), fingerprint(&v));
             }
+            Err(e) => return print_error(e),
         }
     }
     if let Some(dir) = &mcp_dir {
-        if Path::new(dir).is_dir() {
-            let mut combined = String::new();
-            let mut paths: Vec<PathBuf> = fs::read_dir(dir)
-                .map(|rd| rd.filter_map(|e| e.ok().map(|e| e.path())).collect())
-                .unwrap_or_default();
-            paths.sort();
-            for path in paths {
-                if path.extension().and_then(|e| e.to_str()) == Some("json") {
-                    match load(&path) {
-                        Ok(v) => {
-                            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("template");
-                            validate_mcp_template(&v, name, &mut findings);
-                            combined.push_str(&canonical(&v));
-                        }
-                        Err(e) => return print_error(e),
-                    }
-                }
-            }
-            if !combined.is_empty() {
-                fingerprints.insert("mcp_templates".to_string(), fnv1a64(combined.as_bytes()));
-            }
+        match check_templates(Path::new(dir), expected.as_ref(), &mut findings) {
+            Ok(hash) => { fingerprints.insert("mcp_templates".to_string(), hash); }
+            Err(e) => return print_error(e),
         }
     }
     if let Some(p) = &skills {
-        if Path::new(p).is_file() {
-            match load(Path::new(p)) {
-                Ok(v) => {
-                    validate_skills(&v, &mut findings);
-                    fingerprints.insert("skills".to_string(), fingerprint(&v));
-                }
-                Err(e) => return print_error(e),
+        match load(Path::new(p)) {
+            Ok(v) => {
+                validate_skills(&v, &mut findings);
+                fingerprints.insert("skills".to_string(), fingerprint(&v));
             }
+            Err(e) => return print_error(e),
         }
     }
 
@@ -337,9 +397,7 @@ fn run(args: &[String]) -> i32 {
         "fingerprints": fingerprints,
         "safety": {"network_used": false, "writes_files": false, "default_deny": true},
     });
-    if json_out || true {
-        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
-    }
+    println!("{}", serde_json::to_string_pretty(&report).unwrap_or_else(|_| "{}".into()));
     if ok { 0 } else { 1 }
 }
 
@@ -456,5 +514,77 @@ mod tests {
         validate_skills(&json!({"agents": {"claude_code": [
             {"id": "s", "manual_required": false, "enabled": false}]}}), &mut out);
         assert!(out.iter().all(|f| f.severity != "blocker"));
+    }
+
+    #[test]
+    fn missing_requested_inputs_cannot_report_success() {
+        for flag in ["--registry", "--skills", "--mcp", "--mcp-dir"] {
+            assert_eq!(run(&[flag.into(), "missing-guard-input".into()]), 2);
+            assert_eq!(run(&["--check".into(), flag.into(), "--json".into()]), 2);
+        }
+    }
+
+    #[test]
+    fn disabled_index_requires_explicit_boolean_and_unique_connectors() {
+        for v in [
+            json!({"connectors":["github"]}),
+            json!({"all_disabled":"true","connectors":["github"]}),
+            json!({"all_disabled":true,"connectors":[]}),
+            json!({"all_disabled":true,"connectors":["github","github"]}),
+            json!({"all_disabled":true,"connectors":[null]}),
+        ] {
+            let mut out = Vec::new();
+            validate_mcp(&v, &mut out);
+            assert!(out.iter().any(|f| f.severity == "blocker"));
+        }
+    }
+
+    #[test]
+    fn incomplete_registries_cannot_validate() {
+        let mut out = Vec::new();
+        validate_registry(&json!({"tools":[]}), &mut out);
+        assert!(out.iter().any(|f| f.severity == "blocker"));
+        for v in [
+            json!({"agents":{}}),
+            json!({"agents":{"a":{}}}),
+            json!({"agents":{"a":[]}}),
+            json!({"agents":{"a":[{"id":"s","manual_required":false,"enabled":"false"}]}}),
+            json!({"skill_count":2,"agents":{"a":[{"id":"s","manual_required":false,"enabled":false}]}}),
+        ] {
+            let mut out = Vec::new();
+            validate_skills(&v, &mut out);
+            assert!(out.iter().any(|f| f.severity == "blocker"));
+        }
+    }
+
+    #[test]
+    fn directory_must_match_declared_template_set() {
+        let temp = env::temp_dir().join(format!("tool-stack-test-{}", std::process::id()));
+        fs::create_dir(&temp).unwrap();
+        let dir = temp.join("templates");
+        fs::create_dir(&dir).unwrap();
+        let index = temp.join("index.json");
+        fs::write(&index, r#"{"all_disabled":true,"connectors":["one","two"]}"#).unwrap();
+        let check = || run(&["--mcp".into(), index.display().to_string(),
+                             "--mcp-dir".into(), dir.display().to_string()]);
+        let empty = check();
+        let write = |id: &str| fs::write(dir.join(format!("{id}.template.json")),
+            json!({"enabled":false,"config_path_placeholder":format!("23_configs/mcp/{id}.json")}).to_string()).unwrap();
+        write("one");
+        let partial = check();
+        write("two");
+        let complete = check();
+        let other = dir.join("other.template.json");
+        fs::rename(dir.join("two.template.json"), &other).unwrap();
+        let mismatched = check();
+        fs::remove_file(other).unwrap();
+        fs::remove_file(dir.join("one.template.json")).unwrap();
+        fs::remove_file(index).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(temp).unwrap();
+        assert_ne!(empty, 0);
+        assert_ne!(partial, 0);
+        assert_eq!(complete, 0);
+        assert_ne!(mismatched, 0);
     }
 }
