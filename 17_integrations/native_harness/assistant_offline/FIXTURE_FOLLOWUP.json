@@ -1,0 +1,41 @@
+{
+  "compatibility_target": "234de53f3b6472455d893934be6fdf75a1ccb4bf",
+  "files": {
+    "nova_google_readonly.py": {
+      "bytes": 4305,
+      "git_blob": "9465133710855eda155433200e20a5490255b48a",
+      "sha256": "7b5f31a0eb9cf36d64cf3ba1e093fb901dcaf2436b7da7af86b0ea60018577ba"
+    },
+    "nova_planner.py": {
+      "bytes": 5031,
+      "git_blob": "9a5d8713999788eda38166e56a609d03de780a5e",
+      "sha256": "4605cb85ee9856eca4630deb0319e471a132c7497c22b2a3516b44a2c8d30734"
+    },
+    "nova_workflow.py": {
+      "bytes": 7384,
+      "git_blob": "4fd5dc5e76111bdf3e336aefc17903fccd456993",
+      "sha256": "d6a1cd8ea3c56f7dba408096d02c11099b219802190605585d30b5122d37deed"
+    },
+    "test_nova_google_readonly.py": {
+      "bytes": 3554,
+      "git_blob": "88b0aba575203350a0b4937f0950d4d09c539096",
+      "sha256": "5586c2c0611c29a1e7604788b52caf3f060fc445d3511eb4b5fcb31a96ef71cc"
+    },
+    "test_nova_planner.py": {
+      "bytes": 2994,
+      "git_blob": "25485141622c1c7906e95f870d762247947c4249",
+      "sha256": "e4176c6fe981517e7283d821a8f1f0cd88a7b43b7b8a2230617581408f38ce85"
+    },
+    "test_nova_workflow.py": {
+      "bytes": 7495,
+      "git_blob": "6e58e3bf468692eeec7636ef2fde65e21b1637f8",
+      "sha256": "7036feefdc35acf10cd63bef48bd6be8b7d948c8362cd99523b782b811bfd0af"
+    }
+  },
+  "installed": false,
+  "live_accepted": false,
+  "original_manifest_sha256": "fa426239c56d8803d9c15112db17436063b8f132fae6529b17f0484c17875be8",
+  "original_port": "acecbdf674f423a520be4d03e87c96ac518513ee",
+  "schema": "assistant_offline_fixture_compatibility/1",
+  "scope": "Synthetic approval transport and test isolation only. No account or installed acceptance."
+}

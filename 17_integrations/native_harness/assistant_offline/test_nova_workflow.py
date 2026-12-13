@@ -4,22 +4,16 @@ Only the calendar and human renderer are synthetic fixtures.
 import sys,os,tempfile,unittest,json
 from pathlib import Path
 from datetime import datetime,timezone
-sys.path.insert(0,sys.argv.pop(1))  # installed Hermes source, explicitly supplied
-sys.path.insert(0,str(Path(__file__).parent))
-from nova_workflow import Assistant,SyntheticCalendar,synthetic_renderer
-from nova_planner import StateConflict
-from test_nova_planner import TASKS,EVENTS,CAL,NOW
+from unittest.mock import patch
 
 class WorkflowTests(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.root=Path(self.tmp.name)
-  self.old=os.environ.get('HERMES_HOME');os.environ['HERMES_HOME']=str(self.root)
+  self.addCleanup(self.tmp.cleanup)
+  self.enterContext(patch.dict(os.environ, HERMES_HOME=str(self.root)))
   self.cal=SyntheticCalendar(self.root/'calendar.json',EVENTS)
   self.a=Assistant(self.root,TASKS,self.cal,CAL)
- def tearDown(self):
-  self.a.close();self.tmp.cleanup()
-  if self.old is None:os.environ.pop('HERMES_HOME',None)
-  else:os.environ['HERMES_HOME']=self.old
+  self.addCleanup(lambda:self.a.close())
  def preview(self):return self.a.preview('Review pending study','2026-11-18T11:00:00+00:00',45,NOW)
  def test_native_task_recall_and_no_reschedule(self):
   self.assertEqual(self.a.recall()[0]['status'],'Done')
@@ -30,6 +24,46 @@ class WorkflowTests(unittest.TestCase):
    synthetic_renderer(decision)
    with self.assertRaises(StateConflict):self.a.execute(self.preview(),NOW,timeout=.01)
   self.assertEqual(len(self.cal.list()),1)
+  self.assertEqual(self.cal.create_calls,0)
+  self.assertEqual(self.a.saved_results(),[])
+ def test_legacy_renderer_only_answers_synthetic_calendar_approval(self):
+  sinks = []
+  frames = []
+
+  def legacy_bind(write_json, emit):
+   sinks.append(write_json)
+
+  with patch.object(server_requests, 'bind_sinks', legacy_bind):
+   synthetic_renderer('once', frames=frames)
+  render, = sinks
+  params = {'session_id':self.a.sid, 'tool_name':'nova_synthetic_calendar_create',
+            'choices':['once','deny'], 'allow_session':False, 'allow_permanent':False}
+  frame = {'id':'synthetic-request', 'method':'approval', 'params':params}
+  with patch.object(server_requests, 'resolve_response') as resolve:
+   render(dict(frame, method='clarify'))
+   for invalid in ({'session_id':'unrelated-test-session'}, {'tool_name':'other-test-tool'},
+                   {'kind':'access'}, {'allow_permanent':True}):
+    with self.subTest(invalid=invalid):
+     render(dict(frame, params=dict(params, **invalid)))
+   resolve.assert_not_called()
+   self.assertEqual(frames, [])
+   render(frame)
+   resolve.assert_called_once_with({'jsonrpc':'2.0', 'id':frame['id'],
+                                    'result':{'choice':'once','all':False}})
+   self.assertEqual(frames, [frame])
+ def test_current_binding_scopes_answerability_and_does_not_retry_type_error(self):
+  calls = []
+
+  def failing_bind(write_json, emit, answerable):
+   calls.append(answerable)
+   raise TypeError('inside binding')
+
+  with patch.object(server_requests, 'bind_sinks', failing_bind):
+   with self.assertRaisesRegex(TypeError, 'inside binding'):
+    synthetic_renderer('once')
+  answerable, = calls
+  self.assertTrue(answerable(self.a.sid))
+  self.assertFalse(answerable('unrelated-test-session'))
  def test_exact_preview_execution_readback_and_replay(self):
   synthetic_renderer('once');p=self.preview();result=self.a.execute(p,NOW)
   self.assertEqual(result['status'],'readback_verified')
@@ -66,7 +100,6 @@ class WorkflowTests(unittest.TestCase):
   with self.assertRaises(StateConflict):self.a.execute(self.preview(),NOW)
   self.assertEqual(self.cal.create_calls,0)
  def test_expired_decision_rejected_after_wait(self):
-  from unittest.mock import patch
   synthetic_renderer('once')
   with patch('nova_workflow.monotonic',side_effect=[100,131],create=True):
    with self.assertRaises(StateConflict):self.a.execute(self.preview(),NOW,timeout=30)
@@ -91,4 +124,22 @@ class WorkflowTests(unittest.TestCase):
  def test_tampered_preview_rejected_before_prompt(self):
   p=self.preview();p['calendar_id']='wrong-calendar'
   with self.assertRaises(StateConflict):self.a.execute(p,NOW)
-if __name__=='__main__':unittest.main(verbosity=2)
+if __name__=='__main__':
+ if len(sys.argv) < 2:
+  raise SystemExit('Usage: python -I -B test_nova_workflow.py <hermes-source>')
+ hermes_source = Path(sys.argv.pop(1)).resolve(strict=True)
+ with tempfile.TemporaryDirectory(prefix='nova-workflow-') as scratch:
+  root = Path(scratch)
+  env = {key:os.environ[key] for key in ('SystemRoot','WINDIR','SystemDrive') if key in os.environ}
+  env.update(HERMES_HOME=str(root/'hermes'), HOME=str(root/'profile'),
+             USERPROFILE=str(root/'profile'), APPDATA=str(root/'roaming'),
+             LOCALAPPDATA=str(root/'local'), TMPDIR=scratch, TEMP=scratch, TMP=scratch)
+  for key in ('HERMES_HOME','USERPROFILE','APPDATA','LOCALAPPDATA'):
+   Path(env[key]).mkdir()
+  with patch.dict(os.environ, env, clear=True):
+   sys.path[:0] = [str(Path(__file__).parent), str(hermes_source)]
+   from nova_workflow import Assistant,SyntheticCalendar,server_requests,synthetic_renderer
+   from nova_planner import StateConflict
+   from test_nova_planner import TASKS,EVENTS,CAL,NOW
+
+   unittest.main(verbosity=2)

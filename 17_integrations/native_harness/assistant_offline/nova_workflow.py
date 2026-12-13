@@ -6,11 +6,15 @@ The test renderer is a fixture, not a human decision and not a live grant.
 import json,os,uuid
 from time import monotonic
 from datetime import timedelta
+from inspect import Parameter, signature
 from pathlib import Path
 from tools.todo_tool import TodoStore
 from hermes_state import SessionDB
 from tui_gateway import server_requests
 from nova_planner import plan_one,preview_event,verify_preview,StateConflict,digest
+
+_SYNTHETIC_SESSION = 'nova-personal-synthetic'
+_SYNTHETIC_CALENDAR_TOOL = 'nova_synthetic_calendar_create'
 
 class SyntheticCalendar:
  def __init__(self,path,events):
@@ -44,7 +48,7 @@ class Assistant:
  def __init__(self,home,records,calendar,calendar_info):
   if type(calendar) is not SyntheticCalendar:raise StateConflict('Live connectors are not enabled')
   self.home=Path(home);self.home.mkdir(parents=True,exist_ok=True)
-  self.db=SessionDB(self.home/'state.db');self.sid='nova-personal-synthetic'
+  self.db=SessionDB(self.home/'state.db');self.sid=_SYNTHETIC_SESSION
   self.db.create_session(self.sid,'local')
   self.calendar=calendar;self.calendar_info=calendar_info;self.used=set()
   self.todos=TodoStore()
@@ -79,7 +83,7 @@ class Assistant:
   if preview['preview_hash'] in self.used:raise StateConflict('Preview already consumed')
   verify_preview(preview,self.recall(),self.calendar.list(),now)
   response=server_requests.send('approval',self.sid,{
-    'request_id':uuid.uuid4().hex,'tool_name':'nova_synthetic_calendar_create',
+    'request_id':uuid.uuid4().hex,'tool_name':_SYNTHETIC_CALENDAR_TOOL,
     'command':'Create one synthetic calendar event',
     'description':json.dumps(preview,sort_keys=True),
     'choices':['once','deny'],'allow_session':False,'allow_permanent':False},timeout=timeout)
@@ -109,10 +113,36 @@ class Assistant:
 
 def synthetic_renderer(choice,before_answer=None,frames=None):
  """Offline test surface only. Never register on the working gateway process."""
+ def answerable(sid):
+  return sid == _SYNTHETIC_SESSION
+
  def render(frame):
+  params = frame.get('params')
+  if (frame.get('method') != 'approval' or not isinstance(params, dict)
+      or not answerable(params.get('session_id'))
+      or params.get('tool_name') != _SYNTHETIC_CALENDAR_TOOL
+      or params.get('kind') not in (None, 'command')
+      or params.get('choices') != ['once', 'deny']
+      or params.get('allow_session') is not False
+      or params.get('allow_permanent') is not False):
+   return
   if frames is not None:frames.append(frame)
   if before_answer:before_answer()
   if choice is not None:
    server_requests.resolve_response({'jsonrpc':'2.0','id':frame['id'],
        'result':{'choice':choice,'all':False}})
- server_requests.bind_sinks(render,lambda *_:None)
+
+ def emit(event, sid, payload):
+  pass
+
+ bind_sinks = server_requests.bind_sinks
+ parameters = signature(bind_sinks).parameters
+ if 'answerable' in parameters:
+  bind_sinks(render, emit, answerable=answerable)
+ elif len(parameters) == 2 and all(
+     param.kind in (Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD)
+     for param in parameters.values()):
+  # The legacy transport has no capability callback. The frame guard still applies.
+  bind_sinks(render, emit)
+ else:
+  raise TypeError('Unsupported Hermes bind_sinks signature')
