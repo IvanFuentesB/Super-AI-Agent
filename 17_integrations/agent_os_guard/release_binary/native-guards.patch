@@ -1,0 +1,1717 @@
+diff --git a/01_projects/ghoti_os_app/cu_guard_binary.py b/01_projects/ghoti_os_app/cu_guard_binary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..52e9eca159bbdeebb9bbbae7585a35d2ea3a5565
+--- /dev/null
++++ b/01_projects/ghoti_os_app/cu_guard_binary.py
+@@ -0,0 +1,99 @@
++"""Which ghoti_cu_guard runs in an installed release, and how any failure becomes a structured refusal.
++
++Installed release (a ``release.json`` at the release root): only the packaged executable
++``01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.exe``, and only when its bytes equal both its entry in
++the release manifest and the reviewed pin in ``ghoti_cu_guard.provenance.json``
++(``03_scripts/ghoti_runtime/native_binary.py``). No ``guard/target``, Cargo or other override. The guard
++appends ``guard_log.jsonl`` to its working directory; in a release that directory is the mirrored
++``01_projects/ghoti_os_app/logs`` under Ghoti's runtime root, never the immutable release.
++
++Development checkout (no ``release.json``): callers keep their existing lookup unchanged
++(``guard/target/debug/ghoti_cu_guard.exe``, else ``cargo run`` in the guard crate).
++
++The guard prints text and exits 0 (PASS/WARN) or 1 (BLOCKER); both are decisions. Refusals
++(``result: "ERROR"``, ``returncode: None``):
++  cu_guard_unavailable        this release does not package the guard
++  cu_guard_binary_invalid     the packaged bytes differ from the release manifest or the pin
++  cu_guard_invocation_failed  cannot launch, timed out, or missing, ambiguous or inconsistent result
++"""
++
++from __future__ import annotations
++
++import importlib.util
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PACKAGED = "01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.exe"
++PROVENANCE = "01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.provenance.json"
++STATE_LOGS = "01_projects/ghoti_os_app/logs"
++_NATIVE = "03_scripts/ghoti_runtime/native_binary.py"
++
++
++def installed(root: Path = REPO_ROOT) -> bool:
++    return (Path(root) / "release.json").is_file()
++
++
++def _native(root: Path):
++    # Loaded only on the installed route, so a checkout keeps its behaviour even without 03_scripts.
++    spec = importlib.util.spec_from_file_location("ghoti_native_binary_for_cu_guard", Path(root) / _NATIVE)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++def refusal(reason: str, error: str | None = None) -> dict:
++    text = f"[BLOCKER] {reason}" + (f": {error[-500:]}" if error else "")
++    result = {"result": "ERROR", "returncode": None, "stdout": text + "\nRESULT: ERROR\n",
++              "reason": reason, "reasons": [reason]}
++    if error:
++        result["error"] = error[-500:]
++    return result
++
++
++def resolve(root: Path = REPO_ROOT) -> dict:
++    """The packaged executable of an installed release, or a refusal."""
++    try:
++        target = _native(root).resolve_packaged(root, PACKAGED, PROVENANCE)
++    except (OSError, ImportError, AttributeError) as error:
++        return refusal("cu_guard_unavailable", f"{type(error).__name__}: {error}")
++    if "failure" in target:
++        return refusal("cu_guard_" + target["failure"], target["error"])
++    return target
++
++
++def built(root: Path, dev_exe: Path) -> bool:
++    """Status flag: an installed release has a bound, pinned guard; a checkout has a built debug guard."""
++    return "argv" in resolve(root) if installed(root) else Path(dev_exe).exists()
++
++
++def work_dir(root: Path = REPO_ROOT, default: Path | None = None) -> Path:
++    """Where guard inputs and ``guard_log.jsonl`` go: ``default`` in a checkout, the runtime mirror in a release."""
++    if not installed(root):
++        return Path(default)
++    return _native(root).state_dir(root, STATE_LOGS)
++
++
++def invoke(plan_path, *, root: Path = REPO_ROOT, timeout: int = 60, executable: Path | None = None) -> dict:
++    """Run the packaged guard on ``plan_path``. ``{"result", "returncode", "stdout"}`` or a refusal; never raises.
++    ``executable`` is a development-only test override."""
++    override = not installed(root) and executable is not None and Path(executable).is_file()
++    target = {"argv": [str(executable)]} if override else resolve(root)
++    if "argv" not in target:
++        return target
++    try:
++        native = _native(REPO_ROOT if override else root)
++        cwd = work_dir(root) if installed(root) else Path(root)
++        cwd.mkdir(parents=True, exist_ok=True)
++    except (OSError, ValueError, ImportError, AttributeError) as error:
++        return refusal("cu_guard_invocation_failed", f"{type(error).__name__}: {error}")
++    result = native.run(target["argv"], [str(plan_path)], cwd=cwd, timeout=timeout)
++    if "failure" in result:
++        return refusal("cu_guard_invocation_failed", result["error"])
++    markers = [line for line in result["stdout"].splitlines() if line.lstrip().startswith("RESULT:")]
++    if any(line.lstrip().startswith("RESULT:") for line in result["stderr"].splitlines()):
++        return refusal("cu_guard_invocation_failed", "unexpected guard RESULT on stderr")
++    verdict = markers[0].removeprefix("RESULT: ") if len(markers) == 1 else None
++    if verdict not in ("PASS", "WARN", "BLOCKER") or result["returncode"] != (1 if verdict == "BLOCKER" else 0):
++        return refusal("cu_guard_invocation_failed",
++                       result["stderr"].strip() or f"exit {result['returncode']} with guard RESULT {verdict}")
++    return {"result": verdict, "returncode": result["returncode"], "stdout": result["stdout"]}
+diff --git a/01_projects/ghoti_os_app/ghoti_cu.py b/01_projects/ghoti_os_app/ghoti_cu.py
+index e39ff34e1d24a5c4f9daf3db7344e8b4ddc314e1..cf91063992b35bfda1b6b106666c3b98504ad1ed 100644
+--- a/01_projects/ghoti_os_app/ghoti_cu.py
++++ b/01_projects/ghoti_os_app/ghoti_cu.py
+@@ -8,5 +8,4 @@
+ Hard properties (enforced in code, verified in tests):
+-  - The ONLY subprocess this tool ever spawns is the fixed local Rust guard
+-    binary (guard/target/debug/ghoti_cu_guard.exe, or `cargo run` inside the
+-    guard crate as build fallback). Never a shell, never arbitrary commands.
++  - Installed guard checks use only the packaged, pinned binary. A development
++    checkout uses the debug binary or `cargo run` inside the guard crate.
+   - No network imports, no APIs, no account actions, no live browser/keyboard.
+@@ -25,2 +24,3 @@
+ import hashlib
++import importlib.util
+ import json
+@@ -29,2 +29,5 @@
+ import sys
++import tempfile
++import uuid
++from contextlib import nullcontext
+ from datetime import datetime
+@@ -35,7 +38,2 @@
+ CONFIG = CU / "config" / "allowlist.json"
+-QUEUE_FILE = CU / "queue" / "queue.json"
+-PLANS_DIR = CU / "plans"
+-LOGS_DIR = CU / "logs"
+-EVIDENCE_DIR = CU / "evidence"
+-OUTPUT_DIR = CU / "output"
+ FIXTURES_DIR = CU / "fixtures"
+@@ -43,3 +41,2 @@
+ GUARD_EXE = GUARD_DIR / "target" / "debug" / "ghoti_cu_guard.exe"
+-RUN_LOG = LOGS_DIR / "run_log.jsonl"
+ REPO_ROOT = CU.parent.parent
+@@ -49,2 +46,15 @@
+ 
++_spec = importlib.util.spec_from_file_location("ghoti_cu_guard_binary", CU / "cu_guard_binary.py")
++cu_guard_binary = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(cu_guard_binary)
++
++# Only mutable state follows the guard log into the installed runtime mirror.
++LOGS_DIR = cu_guard_binary.work_dir(REPO_ROOT, CU / "logs")
++STATE_CU = LOGS_DIR.parent
++RUN_LOG = LOGS_DIR / "run_log.jsonl"
++QUEUE_FILE = STATE_CU / "queue" / "queue.json"
++PLANS_DIR = STATE_CU / "plans"
++EVIDENCE_DIR = STATE_CU / "evidence"
++OUTPUT_DIR = STATE_CU / "output"
++
+ # Keywords that make `propose` refuse a goal outright (mirrors guard blocklist).
+@@ -87,3 +97,3 @@
+ # Fixed operator/vault status targets (not plan-controlled).
+-VAULT_AUTO_STATUS = REPO_ROOT / "14_context" / "obsidian_vault" / "GHOTI_AUTO_STATUS.md"
++VAULT_AUTO_STATUS = STATE_CU.parent.parent / "14_context" / "obsidian_vault" / "GHOTI_AUTO_STATUS.md"
+ 
+@@ -121,4 +131,67 @@
+ def save_queue(queue):
+-    QUEUE_FILE.parent.mkdir(exist_ok=True)
+-    QUEUE_FILE.write_text(json.dumps(queue, indent=2), encoding="utf-8")
++    QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
++    # Readers see either complete snapshot, even if a writer exits mid-write.
++    handle = tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=QUEUE_FILE.parent, delete=False)
++    staged = Path(handle.name)
++    try:
++        with handle:
++            json.dump(queue, handle, indent=2)
++        staged.replace(QUEUE_FILE)
++    finally:
++        staged.unlink(missing_ok=True)
++
++
++def _edit_queue(edit):
++    """Lock a stable sibling of the replaced file, only for a short read/edit/write."""
++    try:
++        QUEUE_FILE.parent.mkdir(parents=True, exist_ok=True)
++        with QUEUE_FILE.with_suffix(".lock").open("a+b") as lock:
++            if sys.platform == "win32":
++                import msvcrt
++                lock.seek(0)
++                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
++            else:
++                import fcntl
++                fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
++            queue = load_queue()
++            plan = edit(queue)
++            if plan is not None:
++                save_queue(queue)
++            return plan
++    except (OSError, ValueError):
++        print("REFUSED: queue update unavailable", file=sys.stderr)
++        return None
++
++
++def _append_plan(record):
++    def append(queue):
++        record["id"] = queue["next_id"]
++        queue["next_id"] += 1
++        queue["plans"].append(record)
++        return record
++    return _edit_queue(append)
++
++
++def _snapshot(plan):
++    # JSON distinguishes true, 1 and 1.0, unlike Python container equality.
++    return json.dumps(plan, sort_keys=True)
++
++
++def _replace_plan(record, expected, *, auto_progress=False):
++    def replace(queue):
++        matches = [p for p in queue["plans"] if p["id"] == record["id"]]
++        current = matches[0] if len(matches) == 1 else None
++        # A stop can coexist with the outcome of an already admitted step.
++        if auto_progress and current and current["status"] == "auto_executing" and "stop_requested" in current:
++            record["stop_requested"] = current.pop("stop_requested")
++            if record["status"] == "auto_executing":
++                record["status"] = "auto_stopped"
++        if (current is None or _snapshot(current) != expected
++                or _snapshot(current["plan"]) != _snapshot(record["plan"])):
++            print("REFUSED: queued plan changed", file=sys.stderr)
++            return None
++        current.clear()
++        current.update(record)
++        return current
++    return _edit_queue(replace)
+ 
+@@ -134,3 +207,3 @@
+ def log_run(event):
+-    LOGS_DIR.mkdir(exist_ok=True)
++    LOGS_DIR.mkdir(parents=True, exist_ok=True)
+     event = dict(event)
+@@ -146,8 +219,6 @@
+     candidate = Path(target)
+-    if candidate.is_absolute():
+-        resolved = candidate.resolve()
+-    else:
+-        resolved = (CU / candidate).resolve()
+     for base in allowed_dirs:
+-        base_resolved = (CU / base).resolve()
++        home = STATE_CU if base in ("evidence", "output", "plans") else CU
++        resolved = (home / candidate).resolve()
++        base_resolved = (home / base).resolve()
+         try:
+@@ -167,2 +238,5 @@
+     """Run the local Rust guard on a plan file. Returns (result, exit_code, stdout)."""
++    if cu_guard_binary.installed():
++        guard = cu_guard_binary.invoke(plan_file)
++        return guard["result"], guard["returncode"], guard["stdout"]
+     LOGS_DIR.mkdir(exist_ok=True)
+@@ -182,2 +256,14 @@
+ 
++def _queued_guard(body, filename):
++    tmp = QUEUE_FILE.parent / ".tmp"
++    try:
++        tmp.mkdir(parents=True, exist_ok=True)
++        with (tempfile.TemporaryDirectory(dir=tmp) if cu_guard_binary.installed() else nullcontext(tmp)) as work:
++            path = Path(work) / filename
++            path.write_text(json.dumps(body, indent=2), encoding="utf-8")
++            return run_guard(path)
++    except (OSError, ValueError, TypeError, RuntimeError, subprocess.SubprocessError):
++        return "ERROR", None, "REFUSED: queued guard validation unavailable"
++
++
+ # ---------------------------------------------------------------------------
+@@ -230,3 +316,3 @@
+ def exec_render_plan(action, _cfg, _flags):
+-    OUTPUT_DIR.mkdir(exist_ok=True)
++    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+     out = OUTPUT_DIR / ("render_plan_%s.txt" % re.sub(r"[^A-Za-z0-9_-]", "_", str(action.get("target", "unnamed"))))
+@@ -291,3 +377,3 @@
+     import mss
+-    EVIDENCE_DIR.mkdir(exist_ok=True)
++    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+     shot_path = EVIDENCE_DIR / ("screenshot_%s.png" % now().replace(":", "-"))
+@@ -358,3 +444,3 @@
+ def exec_operator_status_update(_action, _cfg, _flags):
+-    OUTPUT_DIR.mkdir(exist_ok=True)
++    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+     out = OUTPUT_DIR / "operator_status.md"
+@@ -426,3 +512,3 @@
+ def exec_dashboard_status_update(_a, _c, _f):
+-    OUTPUT_DIR.mkdir(exist_ok=True)
++    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+     out = OUTPUT_DIR / "dashboard_status.md"
+@@ -494,3 +580,3 @@
+         "root": CU.as_posix(),
+-        "guard_binary_built": GUARD_EXE.exists(),
++        "guard_binary_built": cu_guard_binary.built(REPO_ROOT, GUARD_EXE),
+         "queue": {"total": len(queue["plans"]),
+@@ -538,3 +624,4 @@
+     print("root: %s" % CU.as_posix())
+-    print("guard binary: %s" % ("built" if GUARD_EXE.exists() else "NOT BUILT (cargo fallback)"))
++    missing = "UNAVAILABLE (packaged guard)" if cu_guard_binary.installed() else "NOT BUILT (cargo fallback)"
++    print("guard binary: %s" % ("built" if cu_guard_binary.built(REPO_ROOT, GUARD_EXE) else missing))
+     from collections import Counter
+@@ -603,3 +690,3 @@
+     }
+-    PLANS_DIR.mkdir(exist_ok=True)
++    PLANS_DIR.mkdir(parents=True, exist_ok=True)
+     out = PLANS_DIR / ("%s.json" % slug)
+@@ -616,16 +703,23 @@
+         return 0 if result == "PASS" else 1
+-    queue = load_queue()
+-    plan = find_plan(queue, args.id)
+-    if plan["status"] in ("approved", "executed_once", "denied"):
+-        print("ERROR: plan #%d is already %s" % (plan["id"], plan["status"]), file=sys.stderr)
++
++    def begin(queue):
++        plan = find_plan(queue, args.id)
++        if plan["status"] not in ("proposed", "guard_checked", "pending_human", "validating"):
++            print("ERROR: plan #%d is already %s" % (plan["id"], plan["status"]), file=sys.stderr)
++            return None
++        plan.update(status="validating", guard=None, validation_attempt=uuid.uuid4().hex)
++        return plan
++
++    plan = _edit_queue(begin)
++    if plan is None:
+         return 1
+-    tmp_dir = CU / "queue" / ".tmp"
+-    tmp_dir.mkdir(exist_ok=True)
+-    tmp = tmp_dir / ("plan_%d.json" % plan["id"])
+-    tmp.write_text(json.dumps(plan["plan"], indent=2), encoding="utf-8")
+-    result, code, stdout = run_guard(tmp)
+-    print(stdout.rstrip())
++    expected = _snapshot(plan)
++    result, code, stdout = _queued_guard(plan["plan"], "plan_%d.json" % plan["id"])
++    del plan["validation_attempt"]
+     plan["guard"] = {"result": result, "exit_code": code, "checked_at": now()}
++    plan["status"] = "pending_human" if result == "PASS" else "guard_checked"
++    if _replace_plan(plan, expected) is None:
++        return 1
++    print(stdout.rstrip())
+     if result == "PASS":
+-        plan["status"] = "pending_human"
+         print("plan #%d: guard PASS -> pending_human" % plan["id"])
+@@ -633,5 +727,3 @@
+     else:
+-        plan["status"] = "guard_checked"
+         print("plan #%d: guard %s -> guard_checked (NOT approvable)" % (plan["id"], result))
+-    save_queue(queue)
+     log_run({"event": "validate", "plan_id": plan["id"], "guard_result": result})
+@@ -650,5 +742,3 @@
+         return 1
+-    queue = load_queue()
+     record = {
+-        "id": queue["next_id"],
+         "label": args.label,
+@@ -662,5 +752,5 @@
+     }
+-    queue["plans"].append(record)
+-    queue["next_id"] += 1
+-    save_queue(queue)
++    if _append_plan(record) is None:
++        return 1
++    args.queued_id = record["id"]
+     print("queued plan #%d (%s), status: proposed" % (record["id"], args.label))
+@@ -674,2 +764,3 @@
+     plan = find_plan(queue, args.id)
++    expected = _snapshot(plan)
+     if plan["status"] != "pending_human":
+@@ -688,3 +779,4 @@
+                      "note": "approved for exactly one supervised local action"}
+-    save_queue(queue)
++    if _replace_plan(plan, expected) is None:
++        return 1
+     print("plan #%d approved. Exactly ONE action may now run via execute-once." % plan["id"])
+@@ -695,7 +787,23 @@
+ def cmd_deny(args):
+-    queue = load_queue()
+-    plan = find_plan(queue, args.id)
+-    plan["status"] = "denied"
+-    plan["human"] = {"decision": "denied", "decided_at": now(), "reason": args.reason}
+-    save_queue(queue)
++    def deny(queue):
++        plan = find_plan(queue, args.id)
++        if plan["status"] == "auto_executing":
++            plan.setdefault("stop_requested", {"requested_at": now(), "reason": args.reason})
++            return plan
++        if (plan["status"] in ("executing", "executed_once", "auto_executed", "auto_blocked", "auto_stopped")
++                or plan.get("execution") or plan.get("executions")):
++            print("REFUSED: plan already admitted or finished", file=sys.stderr)
++            return None
++        plan.pop("validation_attempt", None)
++        plan["status"] = "denied"
++        plan["human"] = {"decision": "denied", "decided_at": now(), "reason": args.reason}
++        return plan
++
++    plan = _edit_queue(deny)
++    if plan is None:
++        return 1
++    if plan["status"] == "auto_executing":
++        print("plan #%d: stop requested. The admitted step may still finish." % plan["id"])
++        log_run({"event": "stop_requested", "plan_id": plan["id"]})
++        return 0
+     print("plan #%d denied: %s" % (plan["id"], args.reason))
+@@ -733,2 +841,7 @@
+ 
++    expected = _snapshot(plan)
++    plan["status"] = "executing"
++    if _replace_plan(plan, expected) is None:
++        return 1
++    expected = _snapshot(plan)
+     flags = {"allow_screenshot": getattr(args, "allow_screenshot", False)}
+@@ -736,3 +849,3 @@
+ 
+-    EVIDENCE_DIR.mkdir(exist_ok=True)
++    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+     evidence = {
+@@ -755,3 +868,4 @@
+                          "evidence": evidence_path.as_posix()}
+-    save_queue(queue)
++    if _replace_plan(plan, expected) is None:
++        return 1
+     log_run({"event": "execute_once", "plan_id": plan["id"], "action_type": a_type,
+@@ -789,3 +903,3 @@
+         return 1
+-    plan_id = load_queue()["next_id"] - 1
++    plan_id = ns.queued_id
+     if cmd_validate(argparse.Namespace(plan=None, id=plan_id)) != 0:
+@@ -812,3 +926,3 @@
+         return 1
+-    plan_id = load_queue()["next_id"] - 1
++    plan_id = ns.queued_id
+     validate_rc = cmd_validate(argparse.Namespace(plan=None, id=plan_id))
+@@ -835,3 +949,3 @@
+ def _write_auto_blocked_evidence(record, reason, guard_stdout=None):
+-    EVIDENCE_DIR.mkdir(exist_ok=True)
++    EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+     ev = {
+@@ -848,2 +962,14 @@
+ 
++def _admit_auto_step(record, expected):
++    if record["status"] not in ("proposed_auto", "auto_executing") or "stop_requested" in record:
++        return False
++    record["status"] = "auto_executing"
++    if _replace_plan(record, expected, auto_progress=True) is None:
++        return False
++    if record["status"] == "auto_stopped":
++        print("plan #%d: stopped before the next step" % record["id"])
++        return False
++    return True
++
++
+ def auto_run_plan(plan_body, label, max_actions):
+@@ -853,5 +979,4 @@
+     cfg = load_config()
+-    queue = load_queue()
+     record = {
+-        "id": queue["next_id"], "label": label, "mode": "full_auto_local",
++        "label": label, "mode": "full_auto_local", "validation_attempt": uuid.uuid4().hex,
+         "created_at": now(), "plan": plan_body, "guard": None,
+@@ -860,14 +985,11 @@
+     }
+-    queue["plans"].append(record)
+-    queue["next_id"] += 1
+-    save_queue(queue)
++    if _append_plan(record) is None:
++        return 1
++    expected = _snapshot(record)
+ 
+     # 1. Rust guard, with mode pinned to full_auto_local.
+-    tmp_dir = CU / "queue" / ".tmp"
+-    tmp_dir.mkdir(exist_ok=True)
+     guard_body = dict(plan_body)
+     guard_body["mode"] = "full_auto_local"
+-    tmp = tmp_dir / ("auto_plan_%d.json" % record["id"])
+-    tmp.write_text(json.dumps(guard_body, indent=2), encoding="utf-8")
+-    result, code, stdout = run_guard(tmp)
++    result, code, stdout = _queued_guard(guard_body, "auto_plan_%d.json" % record["id"])
++    del record["validation_attempt"]
+     print(stdout.rstrip())
+@@ -877,4 +999,5 @@
+         record["blocked_reason"] = "guard %s" % result
++        if _replace_plan(record, expected) is None:
++            return 1
+         ev = _write_auto_blocked_evidence(record, "guard %s" % result, stdout)
+-        save_queue(queue)
+         log_run({"event": "auto_run", "plan_id": record["id"], "result": "BLOCKED",
+@@ -891,4 +1014,5 @@
+         record["blocked_reason"] = "non-auto-safe action types: %s" % non_safe
++        if _replace_plan(record, expected) is None:
++            return 1
+         ev = _write_auto_blocked_evidence(record, record["blocked_reason"])
+-        save_queue(queue)
+         print("AUTO-RUN BLOCKED (plan #%d): non-auto-safe types %s. evidence: %s"
+@@ -899,4 +1023,5 @@
+         record["blocked_reason"] = "no actions"
++        if _replace_plan(record, expected) is None:
++            return 1
+         _write_auto_blocked_evidence(record, "no actions")
+-        save_queue(queue)
+         print("AUTO-RUN BLOCKED (plan #%d): no actions." % record["id"])
+@@ -910,2 +1035,5 @@
+             break
++        if not _admit_auto_step(record, expected):
++            return 1
++        expected = _snapshot(record)
+         a_type = action.get("type", "")
+@@ -913,3 +1041,3 @@
+         res = handler(action, cfg, flags) if handler else {"outcome": "REFUSED", "reason": "no handler"}
+-        EVIDENCE_DIR.mkdir(exist_ok=True)
++        EVIDENCE_DIR.mkdir(parents=True, exist_ok=True)
+         ev = {"plan_id": record["id"], "label": label, "mode": "full_auto_local",
+@@ -926,3 +1054,4 @@
+     record["status"] = "auto_executed"
+-    save_queue(queue)
++    if _replace_plan(record, expected, auto_progress=True) is None:
++        return 1
+     skipped = len(actions) - executed
+diff --git a/01_projects/ghoti_os_app/guard/bin/.gitattributes b/01_projects/ghoti_os_app/guard/bin/.gitattributes
+new file mode 100644
+index 0000000000000000000000000000000000000000..d56ed48a1ab03edf2a3b43fdf934546982c48940
+--- /dev/null
++++ b/01_projects/ghoti_os_app/guard/bin/.gitattributes
+@@ -0,0 +1 @@
++ghoti_cu_guard.exe binary
+diff --git a/01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.provenance.json b/01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.provenance.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..441a7787b6b6784ff339b84190e1c8de30d6c7bb
+--- /dev/null
++++ b/01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.provenance.json
+@@ -0,0 +1,22 @@
++{
++  "schema": "ghoti_prebuilt_binary/1",
++  "name": "ghoti_cu_guard.exe",
++  "binary_version": "ghoti_cu_guard/0.1.0",
++  "sha256": "3fc39356c4d4dc19a5677672a944a026e5e29a2c2f449c1061d1a2cb85039307",
++  "bytes": 198656,
++  "source": {
++    "commit": "2281f8e7d76f0d68bee641d73a2628ba494e2b36",
++    "guard_tree": "35432257af508df9d8f21fc8ca8066dba5049f31",
++    "main_rs_blob": "1714227717b3cd132382497a7999fe582e4ff2b8",
++    "cargo_lock_blob": "f8ce220d770360f14052e36a4c529b9feebfb028"
++  },
++  "toolchain": {
++    "rustc": "rustc 1.95.0 (59807616e 2026-04-14), commit 59807616e1fa2540724bfbac14d7976d7e4a3860",
++    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
++    "target": "x86_64-pc-windows-msvc",
++    "linker": "MSVC link.exe 14.42.34433 (Visual Studio 2022 Build Tools)"
++  },
++  "build": "git archive 2281f8e7d76f0d68bee641d73a2628ba494e2b36 rust 01_projects/ghoti_os_app/guard | tar -x; cd 01_projects/ghoti_os_app/guard; RUSTFLAGS='-C link-arg=/Brepro' cargo build --offline --locked --release --bin ghoti_cu_guard",
++  "reproducible": "two independent builds of that archive in separate directories produced these identical bytes; /Brepro replaces the link timestamp and PDB GUID with content hashes",
++  "binding": "an installed release runs this file only when its bytes equal this sha256 and its release.json entry (01_projects/ghoti_os_app/cu_guard_binary.py)"
++}
+diff --git a/01_projects/ghoti_os_app/orchestration_core/modules/computer_use_module.py b/01_projects/ghoti_os_app/orchestration_core/modules/computer_use_module.py
+index 7e637374e3cd5ac8f3dd9d98c495b5637db45911..4e79feb38f8cc68f956da2f0f7a4387c68051e1c 100644
+--- a/01_projects/ghoti_os_app/orchestration_core/modules/computer_use_module.py
++++ b/01_projects/ghoti_os_app/orchestration_core/modules/computer_use_module.py
+@@ -11,2 +11,3 @@
+ import argparse
++import importlib.util
+ import json
+@@ -37,2 +38,8 @@
+     guard_built = (CU / "guard" / "target").is_dir()
++    if (CU.parent.parent / "release.json").is_file():
++        # An installed release has no guard/target: the guard is the packaged, pinned executable.
++        spec = importlib.util.spec_from_file_location("ghoti_cu_guard_binary", CU / "cu_guard_binary.py")
++        module = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(module)
++        guard_built = module.built(CU.parent.parent, CU / "guard" / "target")
+     return present, fixtures, guard_built
+diff --git a/01_projects/ghoti_os_app/post_manager/post_queue.py b/01_projects/ghoti_os_app/post_manager/post_queue.py
+index 46e02b17226c9b926645c57e2b64316e45b7150f..e6f91f2d745eceeb353ba4e4b6bfb0159c91042d 100644
+--- a/01_projects/ghoti_os_app/post_manager/post_queue.py
++++ b/01_projects/ghoti_os_app/post_manager/post_queue.py
+@@ -14,2 +14,3 @@
+ import argparse
++import importlib.util
+ import json
+@@ -17,2 +18,3 @@
+ import sys
++import tempfile
+ from datetime import datetime
+@@ -29,2 +31,6 @@
+ 
++_spec = importlib.util.spec_from_file_location("ghoti_cu_guard_binary", CU / "cu_guard_binary.py")
++cu_guard_binary = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(cu_guard_binary)
++
+ LIVE_CONFIRM = "LIVE-POST-APPROVED"
+@@ -89,2 +95,14 @@
+     }
++    if cu_guard_binary.installed():
++        # An installed release is immutable: the control file goes to the runtime mirror, never the release.
++        try:
++            work = cu_guard_binary.work_dir()
++            work.mkdir(parents=True, exist_ok=True)
++            with tempfile.TemporaryDirectory(dir=work) as folder:
++                tmp = Path(folder) / "_guard_control.json"
++                tmp.write_text(json.dumps(control, indent=2), encoding="utf-8")
++                guard = cu_guard_binary.invoke(tmp)
++        except (OSError, ValueError, TypeError) as error:
++            guard = cu_guard_binary.refusal("cu_guard_invocation_failed", "%s: %s" % (type(error).__name__, error))
++        return guard["result"], guard["returncode"]
+     LOGS_DIR.mkdir(exist_ok=True)
+diff --git a/01_projects/ghoti_os_app/real_computer_use/real_cu.py b/01_projects/ghoti_os_app/real_computer_use/real_cu.py
+index fa7ed68606640300479dc9ba4cb84b9db10d2cd4..1eddbb8870ee69ccb01947a60f0bef2cb242cf2e 100644
+--- a/01_projects/ghoti_os_app/real_computer_use/real_cu.py
++++ b/01_projects/ghoti_os_app/real_computer_use/real_cu.py
+@@ -35,2 +35,5 @@
+ GUARD_SOURCE = GUARD_DIR / "src" / "main.rs"
++_spec = importlib.util.spec_from_file_location("ghoti_cu_guard_binary", CU / "cu_guard_binary.py")
++cu_guard_binary = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(cu_guard_binary)
+ THIRD_PARTY = Path.home() / "Documents" / "AI_Managed_Only" / "21_repos" / "third_party"
+@@ -166,2 +169,10 @@
+ def run_guard(plan_path):
++    if cu_guard_binary.installed():
++        guard = cu_guard_binary.invoke(plan_path)
++        if "reason" in guard:
++            return {"invoked": True, "result": "ERROR", "returncode": None,
++                    "reason": "Rust guard refused: %s" % guard["reason"], "error": guard.get("error")}
++        return {"invoked": True, "result": guard["result"], "returncode": guard["returncode"],
++                "allowed_lines": [line for line in guard["stdout"].splitlines()
++                                  if line.startswith(("[PASS]", "[WARN]", "[BLOCKER]", "RESULT:"))]}
+     source_is_newer = (not GUARD_EXE.exists() or
+@@ -388,3 +399,3 @@
+         "python": sys.version.split()[0],
+-        "rust_guard_binary": GUARD_EXE.exists(),
++        "rust_guard_binary": cu_guard_binary.built(CU.parent.parent, GUARD_EXE),
+         "cargo": bool(shutil.which("cargo")),
+diff --git a/01_projects/runtime_mvp/tests/test_native_guards_release_binary.py b/01_projects/runtime_mvp/tests/test_native_guards_release_binary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6e9d08722aedd4e368ff7cc1c1f4f1eeb2c1f3f0
+--- /dev/null
++++ b/01_projects/runtime_mvp/tests/test_native_guards_release_binary.py
+@@ -0,0 +1,596 @@
++"""The packaged ghoti_policy_checker and ghoti_cu_guard: release allowlist, installed-route resolution and
++structured refusals. Local fixtures only; no clones, installs, Cargo or network."""
++import hashlib
++import importlib.util
++import io
++import json
++import os
++from pathlib import Path
++import subprocess
++import sys
++import tempfile
++import unittest
++from types import SimpleNamespace
++from unittest.mock import patch
++
++REPO_ROOT = Path(__file__).resolve().parents[3]
++sys.path.insert(0, str(REPO_ROOT / "03_scripts"))
++from ghoti_runtime import deployment as dep  # noqa: E402
++
++
++def load(name, relative):
++    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / relative)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++pc = load("policy_checker_binary_under_test", "03_scripts/agent_os/policy_checker_binary.py")
++cg = load("cu_guard_binary_under_test", "01_projects/ghoti_os_app/cu_guard_binary.py")
++gb = load("agent_os_guard_binary_alongside", "03_scripts/agent_os/guard_binary.py")
++BINARIES = {"policy_checker": pc, "cu_guard": cg}
++
++
++def sha(data):
++    return hashlib.sha256(data).hexdigest()
++
++
++def layout(root, module, binary=b"MZ packaged bytes", manifest_digest=None, pin=None, packaged=True):
++    """A release layout: release.json beside 03_scripts, optionally packaging ``module``'s executable."""
++    files = {"03_scripts/ghoti.py": sha(b"# entry")}
++    (root / "03_scripts").mkdir(parents=True)
++    (root / "03_scripts/ghoti.py").write_bytes(b"# entry")
++    if packaged:
++        path = root / module.PACKAGED
++        path.parent.mkdir(parents=True)
++        path.write_bytes(binary)
++        files[module.PACKAGED] = manifest_digest or sha(binary)
++        provenance = json.dumps({"sha256": pin or sha(binary)}).encode()
++        (root / module.PROVENANCE).write_bytes(provenance)
++        files[module.PROVENANCE] = sha(provenance)
++    (root / "release.json").write_text(json.dumps({"commit": "a" * 40, "files": files}), encoding="utf-8")
++
++
++def copy_native(root):
++    """The cu guard loads native_binary from the release it runs in; a fixture release needs that file."""
++    for relative in ("03_scripts/ghoti_runtime/native_binary.py", "03_scripts/agent_os/state_root.py"):
++        target = root / relative
++        target.parent.mkdir(parents=True, exist_ok=True)
++        target.write_bytes((REPO_ROOT / relative).read_bytes())
++
++
++class ReleaseAllowlist(unittest.TestCase):
++    def test_only_the_reviewed_executables_enter_a_release(self):
++        for module in (pc, cg, gb):
++            with self.subTest(module.PACKAGED):
++                self.assertTrue(dep._included(module.PACKAGED))
++                self.assertTrue(dep._included(module.PROVENANCE))
++        for other in ("03_scripts/agent_os/bin/other.exe", "03_scripts/agent_os/ghoti_policy_checker.exe",
++                      "01_projects/ghoti_os_app/guard/bin/other.exe",
++                      "01_projects/ghoti_os_app/guard/target/debug/ghoti_cu_guard.exe",
++                      "01_projects/ghoti_os_app/ghoti_cu_guard.exe", "rust/target/release/ghoti_policy_checker.exe",
++                      "01_projects/ghoti_os_app/guard/src/main.rs"):
++            with self.subTest(other):
++                self.assertFalse(dep._included(other))
++        self.assertEqual({name for name in dep.EXACT_FILES if name.lower().endswith(".exe")},
++                         {gb.PACKAGED, pc.PACKAGED, cg.PACKAGED})
++
++
++class PackagedBinaries(unittest.TestCase):
++    """The committed executables are the pinned ones, built from an existing source commit, and they run."""
++
++    def record(self, module):
++        binary = REPO_ROOT / module.PACKAGED
++        record = json.loads((REPO_ROOT / module.PROVENANCE).read_text(encoding="utf-8"))
++        self.assertEqual(sha(binary.read_bytes()), record["sha256"])
++        self.assertEqual(binary.stat().st_size, record["bytes"])
++        return binary, record
++
++    def test_committed_policy_checker_matches_its_pin_and_runs(self):
++        binary, record = self.record(pc)
++        decision = pc.invoke(["--check"], executable=binary, root=REPO_ROOT)
++        self.assertEqual(decision.get("checker"), "ghoti_policy_checker")
++        self.assertEqual(decision.get("policy_version"), record["policy_version"])
++        self.assertEqual(decision.get("decision"), "deny")  # the built-in default-deny check
++
++    def test_committed_cu_guard_matches_its_pin_and_runs(self):
++        binary, _ = self.record(cg)
++        with tempfile.TemporaryDirectory() as tmp:
++            safe, bad = Path(tmp) / "safe.json", Path(tmp) / "bad.json"
++            safe.write_text(json.dumps({"mode": "approval_gated", "actions": [{"type": "status_summary"}]}), encoding="utf-8")
++            bad.write_text(json.dumps({"mode": "approval_gated", "actions": [{"type": "browser_click"}]}), encoding="utf-8")
++            passed = cg.invoke(safe, executable=binary, root=Path(tmp))
++            blocked = cg.invoke(bad, executable=binary, root=Path(tmp))
++        self.assertEqual((passed["result"], passed["returncode"]), ("PASS", 0))
++        self.assertIn("NOTE: ghoti_cu_guard validates only", passed["stdout"])
++        self.assertEqual((blocked["result"], blocked["returncode"]), ("BLOCKER", 1))
++
++    def test_decisions_are_typed_coherent_and_bound_to_the_input(self):
++        binary, _ = self.record(pc)
++        with tempfile.TemporaryDirectory() as tmp:
++            path = Path(tmp) / "input.json"
++            for flag, payload, faults in (
++                ("--input", {"plan_id": "sample-\u03b1", "dry_run": True, "requires_human_approval": True},
++                 {"plan_id": "other", "policy_version": "other", "dry_run": 1, "live_launch": True,
++                  "requires_human_approval": False, "decision": "deny", "reasons": ["denied"],
++                  "blocked_capabilities": ["account"], "unknown_capabilities": "unknown"}),
++                ("--ownership-input", {"wave_id": "wave-\u03b2", "assignments": []},
++                 {"wave_id": "other", "mode": "other", "overlap_count": False,
++                  "overlaps": [{"file": "a", "agents": ["x", "y"]}]}),
++            ):
++                path.write_text(json.dumps(payload), encoding="utf-8")
++                args = [flag, str(path)]
++                good = pc.invoke(args, executable=binary)
++                self.assertIs(good["allowed"], True)
++                faults.update(ok=1, checker="other", allowed="false",
++                              safety=dict(good["safety"], network_used=0), unexpected=True)
++                cases = {key: json.dumps(dict(good, **{key: value})) for key, value in faults.items()}
++                cases["numeric allowed"] = json.dumps(dict(good, allowed=1))
++                cases["duplicate"] = '{"allowed":false,' + json.dumps(good)[1:]
++                cases["wrong operation"] = json.dumps(good)
++                if flag == "--ownership-input":
++                    cases["invalid overlap"] = json.dumps(dict(good, allowed=False, overlap_count=1,
++                                                              overlaps=[{"file": "a", "agents": ["x", "x"]}]))
++                for key, stdout in cases.items():
++                    with self.subTest(flag=flag, key=key), patch.object(pc.native, "run", return_value={
++                            "stdout": stdout, "stderr": "", "returncode": 0}):
++                        result = pc.invoke(["--check"] if key == "wrong operation" else args, executable=binary)
++                        self.assertIs(result.get("allowed"), False)
++                        self.assertEqual(result.get("reason"), "policy_checker_invocation_failed")
++
++
++class InstalledRoute(unittest.TestCase):
++    """Only the packaged, pinned, manifest-bound bytes run in a release."""
++
++    def resolve(self, module, **kw):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        root = Path(tmp.name)
++        layout(root, module, **kw)
++        copy_native(root)
++        return module.resolve(root), root
++
++    def test_the_bound_packaged_executable_is_the_only_route(self):
++        for name, module in BINARIES.items():
++            with self.subTest(name):
++                target, root = self.resolve(module)
++                self.assertEqual(target["route"], "release")
++                self.assertEqual(target["argv"], [str(root / module.PACKAGED)])
++
++    def test_test_executable_cannot_override_a_release(self):
++        for module, arg in ((pc, ["--check"]), (cg, "plan.json")):
++            for valid in (True, False):
++                _, root = self.resolve(module, pin=None if valid else "0" * 64)
++                with self.subTest(module=module.PACKAGED, valid=valid), tempfile.TemporaryDirectory() as state, \
++                        patch.dict(os.environ, GHOTI_RUNTIME_ROOT=state), \
++                        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 2, "", "")) as run:
++                    result = module.invoke(arg, root=root, executable=root / "03_scripts/ghoti.py")
++                    if valid:
++                        self.assertEqual(run.call_args.args[0][0], str(root / module.PACKAGED))
++                    else:
++                        run.assert_not_called()
++                        self.assertTrue(result["reason"].endswith("_binary_invalid"))
++
++    def test_development_builds_and_cargo_are_ignored_in_a_release(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        root = Path(tmp.name)
++        layout(root, pc, packaged=False)
++        copy_native(root)
++        for dev in ("rust/target/release/ghoti_policy_checker.exe",
++                    "01_projects/ghoti_os_app/guard/target/debug/ghoti_cu_guard.exe"):
++            (root / dev).parent.mkdir(parents=True, exist_ok=True)
++            (root / dev).write_bytes(b"dev build")
++        (root / "rust/Cargo.toml").write_text("[workspace]\n")
++        with patch("shutil.which", return_value=sys.executable):
++            self.assertEqual(pc.resolve(root)["reason"], "policy_checker_unavailable")
++            self.assertEqual(cg.resolve(root)["reason"], "cu_guard_unavailable")
++            self.assertEqual(pc.invoke(["--check"], root=root)["reason"], "policy_checker_unavailable")
++            self.assertEqual(cg.invoke(root / "plan.json", root=root)["reason"], "cu_guard_unavailable")
++        self.assertFalse(pc.built(root, [root / "rust/target/release/ghoti_policy_checker.exe"]))
++        self.assertFalse(cg.built(root, root / "01_projects/ghoti_os_app/guard/target/debug/ghoti_cu_guard.exe"))
++
++    def test_bytes_that_differ_from_the_manifest_or_the_pin_are_refused(self):
++        for name, module in BINARIES.items():
++            for kw in ({"manifest_digest": "0" * 64}, {"pin": "0" * 64}):
++                with self.subTest(name=name, case=kw):
++                    target, _ = self.resolve(module, **kw)
++                    self.assertTrue(target["reason"].endswith("_binary_invalid"))
++                    self.assertIn("differs from the release manifest or the reviewed pin", target["error"])
++
++    def test_a_release_without_the_executable_is_unavailable(self):
++        target, _ = self.resolve(pc, packaged=False)
++        self.assertEqual(target, pc.refusal("policy_checker_unavailable",
++                                            "this release does not package ghoti_policy_checker.exe"))
++        target, _ = self.resolve(cg, packaged=False)
++        self.assertEqual(target, cg.refusal("cu_guard_unavailable", "this release does not package ghoti_cu_guard.exe"))
++
++    def test_development_checkout_is_not_the_installed_route(self):
++        self.assertFalse((REPO_ROOT / "release.json").exists())
++        self.assertFalse(pc.installed(REPO_ROOT))
++        self.assertFalse(cg.installed(cg.REPO_ROOT))
++        self.assertEqual(cg.work_dir(REPO_ROOT, Path("/x/logs")), Path("/x/logs"))
++
++    def test_guard_working_directory_is_outside_the_immutable_release(self):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        release = Path(tmp.name) / "Ghoti" / "releases" / ("b" * 40)
++        layout(release, cg)
++        copy_native(release)
++        with patch.dict(os.environ, {}, clear=False):
++            os.environ.pop("GHOTI_RUNTIME_ROOT", None)
++            work = cg.work_dir(release)
++        self.assertEqual(work, (Path(tmp.name) / "Ghoti" / "runtime").resolve() / cg.STATE_LOGS)
++        self.assertFalse(work.resolve().is_relative_to(release.resolve()))
++
++
++class InstalledCalls(unittest.TestCase):
++    """Run only validation against pinned bytes in a disposable release and runtime."""
++
++    def setUp(self):
++        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
++        self.root, self.state = base / "release", base / "runtime"
++        self.enterContext(patch.dict(os.environ, GHOTI_RUNTIME_ROOT=str(self.state)))
++        self.enterContext(patch.object(sys, "path", sys.path.copy()))
++        self.enterContext(patch.dict(sys.modules))
++
++    def release(self, guard, script):
++        binary = (REPO_ROOT / guard.PACKAGED).read_bytes()
++        self.assertEqual(sha(binary), json.loads((REPO_ROOT / guard.PROVENANCE).read_text("utf-8"))["sha256"])
++        layout(self.root, guard, binary=binary)
++        copy_native(self.root)
++        files = [REPO_ROOT / script, Path(guard.__file__)]
++        if script.endswith("ghoti_agent_os.py"):
++            files.extend(Path(pc.__file__).parent.glob("*.py"))
++            for path in files:
++                sys.modules.pop(path.stem, None)
++        for path in files:
++            target = self.root / path.relative_to(REPO_ROOT)
++            target.parent.mkdir(parents=True, exist_ok=True)
++            target.write_bytes(path.read_bytes())
++        return load("installed_caller", self.root / script)
++
++    def interleave(self, wrapper, check, outer, inner):
++        invoke, paths = wrapper.invoke, []
++
++        def nested(arg, **kwargs):
++            path = Path(arg[-1] if isinstance(arg, list) else arg)
++            paths.append(path)
++            self.assertTrue(path.is_relative_to(self.state))
++            self.assertNotIn("caption-data", path.read_text("utf-8"))
++            if len(paths) == 1:
++                self.assertIs(check(inner), True)
++            return invoke(arg, **kwargs)
++
++        with patch.object(wrapper, "invoke", nested):
++            self.assertIs(check(outer), False)
++        self.assertEqual(len(set(paths)), 2)
++        self.assertFalse(any(path.exists() for path in paths))
++
++    def test_recipe_inputs_are_isolated(self):
++        op = self.release(pc, "03_scripts/operator_recipes/ghoti_operator_recipes.py")
++        self.interleave(op.policy_checker_binary,
++                        lambda caps: op.check_recipe_policy("example", caps)["policy_check_passed"],
++                        ["unknown"], ["repo_read"])
++        for bad in ({"ok": True, "allowed": "false", "decision": "allow"}, [], None):
++            with self.subTest(bad=bad), patch.object(op, "_rust_policy_check", return_value=bad):
++                self.assertIs(op.check_recipe_policy("example", [])["policy_check_passed"], False)
++
++    def test_ownership_inputs_are_isolated(self):
++        agent = self.release(pc, "03_scripts/agent_os/ghoti_agent_os.py")
++        wave = [{"agent": role, "files": ["same"]} for role in ("a", "b")]
++
++        def check(assignments):
++            decision = agent._rust_ownership_check(assignments)
++            self.assertIs(decision["ok"], True)
++            return decision["allowed"]
++
++        self.interleave(agent.policy_checker_binary, check, wave, wave[:1])
++        with patch.object(agent.local_worker, "_write_text", return_value={"written": False}):
++            self.assertIs(agent._rust_ownership_check([])["allowed"], False)
++        self.assertFalse(any(agent.local_worker.RUNS_DIR.iterdir()))
++
++    def test_post_control_inputs_are_isolated(self):
++        post = self.release(cg, "01_projects/ghoti_os_app/post_manager/post_queue.py")
++
++        def check(kind):
++            result = post.run_guard_control({"control_actions": [{"type": kind}], "caption": "caption-data"})
++            self.assertIn(result, (("BLOCKER", 1), ("PASS", 0)))
++            return result[0] == "PASS"
++
++        self.interleave(post.cu_guard_binary, check, "unknown_action", "status_summary")
++        with patch.object(post.cu_guard_binary, "invoke", side_effect=OSError):
++            self.assertEqual(post.run_guard_control({}), ("ERROR", None))
++        self.assertFalse(list(post.cu_guard_binary.work_dir().rglob("*.json")))
++
++    def test_queue_and_validate_leave_release_unchanged(self):
++        cu = self.release(cg, "01_projects/ghoti_os_app/ghoti_cu.py")
++        plan = cu.FIXTURES_DIR / "plan.json"
++        plan.parent.mkdir()
++        plan.write_text('{"mode":"approval_gated","actions":[{"type":"status_summary"}]}', encoding="utf-8")
++
++        def snapshot():
++            return {p: sha(p.read_bytes()) for p in self.root.rglob("*") if p.is_file()}
++
++        original = snapshot()
++        with patch("sys.stdout", new=io.StringIO()):
++            self.assertEqual(cu.cmd_queue(SimpleNamespace(plan=plan, label="sample")), 0)
++            self.assertEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++        self.assertEqual(cu.load_queue()["plans"][0]["status"], "pending_human")
++        self.assertEqual(snapshot(), original)
++        mirror = self.state / "01_projects/ghoti_os_app"
++        for path in (cu.QUEUE_FILE, cu.LOGS_DIR, cu.PLANS_DIR, cu.EVIDENCE_DIR, cu.OUTPUT_DIR, cu.RUN_LOG):
++            self.assertTrue(path.is_relative_to(mirror))
++        self.assertTrue((mirror / "logs/guard_log.jsonl").is_file())
++        self.assertEqual(cu.CONFIG, cu.CU / "config/allowlist.json")
++        self.assertEqual(cu.resolve_within(["fixtures"], "fixtures/plan.json"), plan)
++        self.assertEqual(cu.resolve_within(["output"], "output/x"), mirror / "output/x")
++        for target in ("output/../queue/queue.json", cu.CU / "output/x", cu.CONFIG):
++            self.assertIsNone(cu.resolve_within(["output", "evidence"], target))
++        self.assertFalse(any((cu.QUEUE_FILE.parent / ".tmp").iterdir()))
++
++    def queued(self, *kinds):
++        cu = self.release(cg, "01_projects/ghoti_os_app/ghoti_cu.py")
++        self.enterContext(patch("sys.stdout", new=io.StringIO()))
++        self.enterContext(patch("sys.stderr", new=io.StringIO()))
++        plan = self.state / "input.json"
++        plan.parent.mkdir(exist_ok=True)
++        for kind in kinds:
++            plan.write_text(json.dumps({"mode": "approval_gated", "actions": [{"type": kind}]}), "utf-8")
++            self.assertEqual(cu.cmd_queue(SimpleNamespace(plan=plan, label="sample")), 0)
++        return cu
++
++    def test_validation_preserves_other_decisions_and_new_plans(self):
++        cu = self.queued("status_summary", "unknown_action")
++        guard = cu.run_guard
++
++        def interleave(path):
++            with patch.object(cu, "run_guard", guard):
++                self.assertEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=2)), 1)
++                self.assertEqual(cu.cmd_queue(SimpleNamespace(plan=path, label="new")), 0)
++            return guard(path)
++
++        with patch.object(cu, "run_guard", interleave):
++            self.assertEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++        queue = cu.load_queue()
++        self.assertEqual([p["status"] for p in queue["plans"]], ["pending_human", "guard_checked", "proposed"])
++        self.assertEqual(queue["plans"][1]["guard"]["result"], "BLOCKER")
++        self.assertEqual(queue["next_id"], 4)
++
++    def test_queue_lock_only_covers_writes(self):
++        from ghoti_runtime.process_control import InstanceLock
++        cu = self.queued("status_summary")
++        lock = cu.QUEUE_FILE.with_suffix(".lock")
++        save, guard = cu.save_queue, cu.run_guard
++
++        def locked_save(queue):
++            with self.assertRaises(RuntimeError), InstanceLock(lock):
++                self.fail("queue was unlocked")
++            save(queue)
++
++        def unlocked_guard(path):
++            with InstanceLock(lock):
++                pass
++            return guard(path)
++
++        with patch.object(cu, "save_queue", locked_save), patch.object(cu, "run_guard", unlocked_guard):
++            self.assertEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++
++    def test_denial_supersedes_validation(self):
++        cu = self.queued("status_summary")
++        guard = cu.run_guard
++
++        def deny(path):
++            self.assertEqual(cu.cmd_deny(SimpleNamespace(id=1, reason="fixture")), 0)
++            return guard(path)
++
++        with patch.object(cu, "run_guard", deny):
++            self.assertNotEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++        plan = cu.load_queue()["plans"][0]
++        self.assertEqual((plan["status"], plan["human"]["decision"]), ("denied", "denied"))
++        self.assertIsNone(plan["guard"])
++
++    def test_late_denial_preserves_admitted_and_finished_records(self):
++        cu = self.queued("status_summary")
++        queue = cu.load_queue()
++        for status in ("executing", "executed_once", "auto_executed", "auto_stopped"):
++            with self.subTest(status=status):
++                queue["plans"][0]["status"] = status
++                cu.save_queue(queue)
++                self.assertNotEqual(cu.cmd_deny(SimpleNamespace(id=1, reason="late")), 0)
++                self.assertEqual(cu.load_queue(), queue)
++
++    def test_auto_stop_fences_next_admission_and_preserves_outcome(self):
++        cu = self.queued("status_summary")
++        queue = cu.load_queue()
++        record = queue["plans"][0]
++        record.update(status="auto_executing", executions=[], mode="full_auto_local")
++        cu.save_queue(queue)
++        expected = cu._snapshot(record)
++        self.assertEqual(cu.cmd_deny(SimpleNamespace(id=1, reason="stop")), 0)
++        current = cu.load_queue()["plans"][0]
++        self.assertEqual(current["status"], "auto_executing")
++        self.assertEqual(current["stop_requested"]["reason"], "stop")
++        record["executions"].append({"index": 0, "outcome": "fixture"})
++        self.assertFalse(cu._admit_auto_step(record, expected))
++        current = cu.load_queue()["plans"][0]
++        self.assertEqual(current["status"], "auto_stopped")
++        self.assertEqual(current["executions"], record["executions"])
++        self.assertEqual(current["stop_requested"]["reason"], "stop")
++        self.assertFalse(cu._admit_auto_step(current, cu._snapshot(current)))
++
++    def test_stop_during_final_step_keeps_completion_and_request(self):
++        cu = self.queued("status_summary")
++        queue = cu.load_queue()
++        record = queue["plans"][0]
++        record.update(status="auto_executing", executions=[], mode="full_auto_local")
++        cu.save_queue(queue)
++        expected = cu._snapshot(record)
++        self.assertEqual(cu.cmd_deny(SimpleNamespace(id=1, reason="late")), 0)
++        record.update(status="auto_executed", executions=[{"index": 0, "outcome": "fixture"}])
++        self.assertIsNotNone(cu._replace_plan(record, expected, auto_progress=True))
++        current = cu.load_queue()["plans"][0]
++        self.assertEqual(current["status"], "auto_executed")
++        self.assertEqual(current["executions"], record["executions"])
++        self.assertEqual(current["stop_requested"]["reason"], "late")
++
++    def test_unavailable_guard_input_withdraws_prior_pass(self):
++        cu = self.queued("status_summary")
++        args = SimpleNamespace(plan=None, id=1)
++        self.assertEqual(cu.cmd_validate(args), 0)
++        tmp = cu.QUEUE_FILE.parent / ".tmp"
++        tmp.rmdir()
++        tmp.write_bytes(b"occupied")
++        with patch.object(cu, "run_guard") as guard:
++            self.assertNotEqual(cu.cmd_validate(args), 0)
++            guard.assert_not_called()
++        plan = cu.load_queue()["plans"][0]
++        self.assertEqual((plan["status"], plan["guard"]["result"]), ("guard_checked", "ERROR"))
++        self.assertEqual(tmp.read_bytes(), b"occupied")
++
++    def test_interrupted_revalidation_is_not_approvable_and_can_be_superseded(self):
++        cu = self.queued("status_summary")
++        args = SimpleNamespace(plan=None, id=1)
++        self.assertEqual(cu.cmd_validate(args), 0)
++        with patch.object(cu, "run_guard", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
++            cu.cmd_validate(args)
++        plan = cu.load_queue()["plans"][0]
++        self.assertNotEqual(plan["status"], "pending_human")
++        self.assertIsNone(plan["guard"])
++        self.assertEqual(cu.cmd_validate(args), 0)
++
++    def test_new_attempt_with_identical_input_invalidates_older_result(self):
++        cu = self.queued("status_summary")
++        args = SimpleNamespace(plan=None, id=1)
++        guard = cu.run_guard
++
++        def supersede(path):
++            with patch.object(cu, "run_guard", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
++                cu.cmd_validate(args)
++            return guard(path)
++
++        with patch.object(cu, "run_guard", supersede):
++            self.assertNotEqual(cu.cmd_validate(args), 0)
++        self.assertIsNone(cu.load_queue()["plans"][0]["guard"])
++
++    def test_changed_payload_refuses_old_pass(self):
++        cu = self.queued("status_summary")
++        guard = cu.run_guard
++
++        def change(path):
++            queue = cu.load_queue()
++            queue["plans"][0]["plan"]["actions"][0]["type"] = "unknown_action"
++            cu.save_queue(queue)
++            return guard(path)
++
++        with patch.object(cu, "run_guard", change):
++            self.assertNotEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++        plan = cu.load_queue()["plans"][0]
++        self.assertEqual(plan["plan"]["actions"][0]["type"], "unknown_action")
++        self.assertIsNone(plan["guard"])
++
++    def test_failed_cleanup_cannot_publish_pass(self):
++        cu = self.queued("status_summary")
++        cleanup = tempfile.TemporaryDirectory.cleanup
++
++        def fail_after_cleanup(directory):
++            cleanup(directory)
++            raise OSError("fixture")
++
++        with patch.object(tempfile.TemporaryDirectory, "cleanup", fail_after_cleanup):
++            self.assertNotEqual(cu.cmd_validate(SimpleNamespace(plan=None, id=1)), 0)
++        plan = cu.load_queue()["plans"][0]
++        self.assertEqual((plan["status"], plan["guard"]["result"]), ("guard_checked", "ERROR"))
++
++    def test_both_status_forms_use_the_packaged_guard(self):
++        cu = self.release(cg, "01_projects/ghoti_os_app/ghoti_cu.py")
++        # Keep unrelated status probes entirely synthetic, including the WSL share.
++        exists = Path.exists
++        self.enterContext(patch.object(Path, "home", return_value=self.state))
++        self.enterContext(patch.object(Path, "exists", lambda p: not p.anchor.startswith("\\\\") and exists(p)))
++        sys.modules.update(playwright_fixture_adapter=None, mss_observe_adapter=None)
++        for available in (True, False):
++            if not available:
++                (self.root / cg.PROVENANCE).write_text("{}", encoding="utf-8")
++            with self.subTest(available=available), patch("sys.stdout", new=io.StringIO()) as out:
++                self.assertIs(cu.status_snapshot()["guard_binary_built"], available)
++                cu.cmd_status(SimpleNamespace(json=False))
++                self.assertNotIn("cargo", out.getvalue().lower())
++                self.assertEqual("guard binary: built" in out.getvalue(), available)
++
++
++class Refusals(unittest.TestCase):
++    """invoke() never raises: every failure is a structured refusal in the caller's own shape."""
++
++    def script(self, tmp, code):
++        path = Path(tmp) / "fake.py"
++        path.write_text(code, encoding="utf-8")
++        return path
++
++    def policy(self, code, timeout=30):
++        with patch.object(pc, "resolve", return_value={"argv": [sys.executable, "-c", code]}):
++            return pc.invoke([], root=Path(tempfile.gettempdir()), timeout=timeout)
++
++    def test_policy_checker_failures_are_denials(self):
++        cases = {"exit": ("import sys; sys.stderr.write('boom'); sys.exit(3)", "boom"),
++                 "not json": ("print('hello')", "not a JSON object"),
++                 "json list": ("print('[1]')", "not a JSON object"),
++                 "timeout": ("import time; time.sleep(10)", "TimeoutExpired")}
++        for name, (code, expect) in cases.items():
++            with self.subTest(name):
++                result = self.policy(code, timeout=2 if name == "timeout" else 30)
++                self.assertEqual(result["reason"], "policy_checker_invocation_failed")
++                self.assertIn(expect, result["error"])
++                self.assertIs(result["allowed"], False)
++                self.assertEqual(result["decision"], "deny")
++        incomplete = self.policy("print('{\"allowed\": true}')")
++        self.assertIs(incomplete["allowed"], False)
++        self.assertEqual(incomplete["reason"], "policy_checker_invocation_failed")
++
++    def cu(self, code, timeout=30):
++        with tempfile.TemporaryDirectory() as tmp, \
++                patch.object(cg, "resolve", return_value={"argv": [sys.executable, "-c", code]}):
++            copy_native(Path(tmp))
++            return cg.invoke(Path(tmp) / "plan.json", root=Path(tmp), timeout=timeout)
++
++    def test_cu_guard_failures_are_refusals_and_decisions_pass_through(self):
++        cases = {"usage exit": ("import sys; sys.stderr.write('usage'); sys.exit(2)", "usage"),
++                 "no result line": ("print('hello')", "with guard RESULT None"),
++                 "pass with exit 1": ("import sys; print('RESULT: PASS'); sys.exit(1)", "exit 1"),
++                 "timeout": ("import time; time.sleep(10)", "TimeoutExpired")}
++        for name, (code, expect) in cases.items():
++            with self.subTest(name):
++                result = self.cu(code, timeout=2 if name == "timeout" else 30)
++                self.assertEqual(result["reason"], "cu_guard_invocation_failed")
++                self.assertEqual(result["result"], "ERROR")
++                self.assertIsNone(result["returncode"])
++                self.assertIn(expect, result["error"])
++                self.assertIn("RESULT: ERROR", result["stdout"])
++        blocker = self.cu("import sys; print('[BLOCKER] x'); print('RESULT: BLOCKER'); sys.exit(1)")
++        self.assertEqual((blocker["result"], blocker["returncode"]), ("BLOCKER", 1))
++        self.assertEqual(self.cu("print('RESULT: PASS')")["result"], "PASS")
++
++    def test_cu_guard_requires_one_unambiguous_result(self):
++        self.assertEqual(self.cu("print('RESULT: WARN')")["result"], "WARN")
++        for first in ("BLOCKER", "PASS", "UNKNOWN"):
++            with self.subTest(first=first):
++                result = self.cu(f"print('RESULT: {first}'); print('RESULT: PASS')")
++                self.assertEqual(result["result"], "ERROR")
++                self.assertEqual(result["reason"], "cu_guard_invocation_failed")
++        self.assertEqual(self.cu("import sys; print('RESULT: BLOCKER', file=sys.stderr); "
++                                 "print('RESULT: PASS')")["result"], "ERROR")
++
++    def test_executables_that_cannot_launch_are_refusals(self):
++        with tempfile.TemporaryDirectory() as tmp:
++            fake = Path(tmp) / "fake.exe"
++            fake.write_text("not an executable", encoding="utf-8")
++            policy = pc.invoke(["--check"], executable=fake, root=Path(tmp))
++            guard = cg.invoke(Path(tmp) / "plan.json", executable=fake, root=Path(tmp))
++        self.assertEqual(policy["reason"], "policy_checker_invocation_failed")
++        self.assertIn("OSError", policy["error"])
++        self.assertEqual(guard["reason"], "cu_guard_invocation_failed")
++        self.assertIn("OSError", guard["error"])
++
++
++if __name__ == "__main__":
++    unittest.main()
+diff --git a/03_scripts/agent_os/bin/.gitattributes b/03_scripts/agent_os/bin/.gitattributes
+index 7e162ab0bac60b9081febd86c07132e3db52c6f4..4f58520ebde4a8978a594c4cbdfde0ae57adf7be 100644
+--- a/03_scripts/agent_os/bin/.gitattributes
++++ b/03_scripts/agent_os/bin/.gitattributes
+@@ -1 +1,2 @@
+ agent_os_guard.exe binary
++ghoti_policy_checker.exe binary
+diff --git a/03_scripts/agent_os/bin/ghoti_policy_checker.provenance.json b/03_scripts/agent_os/bin/ghoti_policy_checker.provenance.json
+new file mode 100644
+index 0000000000000000000000000000000000000000..54a5f1b9c145b5bd5f408266afbab981a5c5bdef
+--- /dev/null
++++ b/03_scripts/agent_os/bin/ghoti_policy_checker.provenance.json
+@@ -0,0 +1,23 @@
++{
++  "schema": "ghoti_prebuilt_binary/1",
++  "name": "ghoti_policy_checker.exe",
++  "binary_version": "ghoti_policy_checker/0.1.0",
++  "policy_version": "n6.28a-prototype-v1",
++  "sha256": "19cfcf146a1ec3dd650bf2093bbac07d1f840c9ff42cf0f494ab88c1bd2bc97c",
++  "bytes": 304128,
++  "source": {
++    "commit": "2281f8e7d76f0d68bee641d73a2628ba494e2b36",
++    "rust_tree": "6ed16c506967700847159b96a3187903507c125e",
++    "main_rs_blob": "8cbc5ad7d2436c5661e35304e07bb12cd152f958",
++    "cargo_lock_blob": "9835152e9ab268097cd381d9318f8a9adaa45abf"
++  },
++  "toolchain": {
++    "rustc": "rustc 1.95.0 (59807616e 2026-04-14), commit 59807616e1fa2540724bfbac14d7976d7e4a3860",
++    "cargo": "cargo 1.95.0 (f2d3ce0bd 2026-03-21)",
++    "target": "x86_64-pc-windows-msvc",
++    "linker": "MSVC link.exe 14.42.34433 (Visual Studio 2022 Build Tools)"
++  },
++  "build": "git archive 2281f8e7d76f0d68bee641d73a2628ba494e2b36 rust 01_projects/ghoti_os_app/guard | tar -x; cd rust; RUSTFLAGS='-C link-arg=/Brepro' cargo build --offline --locked --release --bin ghoti_policy_checker",
++  "reproducible": "two independent builds of that archive in separate directories produced these identical bytes; /Brepro replaces the link timestamp and PDB GUID with content hashes",
++  "binding": "an installed release runs this file only when its bytes equal this sha256 and its release.json entry (03_scripts/agent_os/policy_checker_binary.py)"
++}
+diff --git a/03_scripts/agent_os/ghoti_agent_os.py b/03_scripts/agent_os/ghoti_agent_os.py
+index 9f8eb62a81d4b31c132124ef697fba749131e2e1..e49ccb810d7ee0227ab3757443264b4243916d56 100644
+--- a/03_scripts/agent_os/ghoti_agent_os.py
++++ b/03_scripts/agent_os/ghoti_agent_os.py
+@@ -43,2 +43,3 @@
+ import sys
++import tempfile
+ import urllib.request
+@@ -53,2 +54,3 @@
+ import approval_queue  # noqa: E402
++import policy_checker_binary  # noqa: E402
+ import sandboxed_local_agent_runner  # noqa: E402
+@@ -252,3 +254,3 @@
+                       "ids": workflow_templates.WORKFLOW_ORDER},
+-        "rust_checker_built": any(c.is_file() for c in RUST_CHECKER_CANDIDATES),
++        "rust_checker_built": policy_checker_binary.built(REPO_ROOT, RUST_CHECKER_CANDIDATES),
+         "simulation_only_remaining": ["agent_arena visual swarm"],
+@@ -281,3 +283,3 @@
+     policy = check_workflow_policy(workflow_id, template["capabilities"])
+-    if not policy.get("policy_check_passed"):
++    if policy.get("policy_check_passed") is not True:
+         return {"ok": False, "action": "plan-workflow", "workflow": workflow_id,
+@@ -342,9 +344,25 @@
+ def _rust_ownership_check(assignments: list[dict]) -> dict | None:
+-    checker = next((c for c in RUST_CHECKER_CANDIDATES if c.is_file()), None)
+-    if checker is None:
++    installed = policy_checker_binary.installed(REPO_ROOT)
++    checker = None if installed else next((c for c in RUST_CHECKER_CANDIDATES if c.is_file()), None)
++    if checker is None and not installed:
+         return None
+     payload = {"wave_id": "agent-os-ownership", "assignments": assignments}
++    if installed:
++        try:
++            runs = local_worker.RUNS_DIR
++            if local_worker._is_allowed_write(runs) is not True:
++                raise ValueError("ownership input directory refused")
++            runs.mkdir(parents=True, exist_ok=True)
++            with tempfile.TemporaryDirectory(dir=runs) as work:
++                plan_file = Path(work) / "ownership_check_input.json"
++                write = local_worker._write_text(plan_file, json.dumps(payload, indent=2) + "\n")
++                if not isinstance(write, dict) or write.get("written") is not True:
++                    raise ValueError("ownership input refused")
++                return policy_checker_binary.invoke(["--ownership-input", str(plan_file)], root=REPO_ROOT)
++        except (OSError, ValueError, TypeError, subprocess.SubprocessError):
++            return policy_checker_binary.refusal("policy_checker_invocation_failed",
++                                                 "ownership input could not be prepared or cleaned up")
+     plan_file = local_worker.RUNS_DIR / "ownership_check_input.json"
+     write = local_worker._write_text(plan_file, json.dumps(payload, indent=2) + "\n")
+-    if not write["written"]:
++    if write.get("written") is not True:
+         return None
+@@ -384,4 +402,6 @@
+     rust_used = decision is not None
+-    if decision is None:
++    if decision is None and not policy_checker_binary.installed(REPO_ROOT):
+         decision = _python_ownership_check(assignments)
++    elif not isinstance(decision, dict) or type(decision.get("allowed")) is not bool:
++        decision = policy_checker_binary.refusal("policy_checker_invocation_failed")
+     decision.update({
+@@ -409,3 +429,3 @@
+     policy = check_workflow_policy(workflow_id, template["capabilities"])
+-    if not policy.get("policy_check_passed"):
++    if policy.get("policy_check_passed") is not True:
+         return {"ok": False, "action": "worker-suggest", "workflow": workflow_id,
+@@ -758,3 +778,3 @@
+         policy = check_workflow_policy(wid, workflow_templates.TEMPLATES[wid]["capabilities"])
+-        if not policy.get("policy_check_passed"):
++        if policy.get("policy_check_passed") is not True:
+             bad_caps.append(wid)
+@@ -765,3 +785,3 @@
+     record("policy_gate_denies_blocked_capability",
+-           not deny.get("policy_check_passed"), deny.get("decision", "?"))
++           deny.get("policy_check_passed") is False, deny.get("decision", "?"))
+ 
+@@ -783,3 +803,3 @@
+     clean = cmd_ownership_check(None)
+-    record("default_wave_has_no_overlap", clean.get("allowed", False),
++    record("default_wave_has_no_overlap", clean.get("allowed") is True,
+            "%d overlap(s)" % clean.get("overlap_count", -1))
+diff --git a/03_scripts/agent_os/policy_checker_binary.py b/03_scripts/agent_os/policy_checker_binary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..465b81e7f6805545eb992a6aa6f0951ef08ded7a
+--- /dev/null
++++ b/03_scripts/agent_os/policy_checker_binary.py
+@@ -0,0 +1,145 @@
++"""Which ghoti_policy_checker runs in an installed release, and how any failure becomes a structured refusal.
++
++Installed release (a ``release.json`` beside ``03_scripts``): only the packaged executable
++``03_scripts/agent_os/bin/ghoti_policy_checker.exe``, and only when its bytes equal both its entry in the
++release manifest and the reviewed pin in ``ghoti_policy_checker.provenance.json``
++(``ghoti_runtime/native_binary.py``). No ``rust/target``, Cargo or Python-mirror substitution.
++
++Development checkout (no ``release.json``): callers keep their existing lookup unchanged
++(``rust/target/{release,debug}`` candidates, the adapter's approved ``cargo run``, else the Python mirror).
++
++Refusals (``ok: False``, ``allowed: False``, ``decision: "deny"``, the checker's own decision shape):
++  policy_checker_unavailable        this release does not package the checker
++  policy_checker_binary_invalid     the packaged bytes differ from the release manifest or the pin
++  policy_checker_invocation_failed  cannot launch, timed out, non-zero exit, or invalid decision
++"""
++
++from __future__ import annotations
++
++import importlib.util
++import json
++from pathlib import Path
++
++REPO_ROOT = Path(__file__).resolve().parents[2]
++PACKAGED = "03_scripts/agent_os/bin/ghoti_policy_checker.exe"
++PROVENANCE = "03_scripts/agent_os/bin/ghoti_policy_checker.provenance.json"
++
++_spec = importlib.util.spec_from_file_location("ghoti_native_binary_for_policy_checker",
++                                               Path(__file__).resolve().parents[1] / "ghoti_runtime" / "native_binary.py")
++native = importlib.util.module_from_spec(_spec)
++_spec.loader.exec_module(native)
++
++
++def installed(root: Path = REPO_ROOT) -> bool:
++    return native.installed(root)
++
++
++def refusal(reason: str, error: str | None = None) -> dict:
++    result = {"ok": False, "checker": "ghoti_policy_checker", "allowed": False, "decision": "deny",
++              "reason": reason, "reasons": [reason]}
++    if error:
++        result["error"] = error[-500:]
++    return result
++
++
++def resolve(root: Path = REPO_ROOT) -> dict:
++    """The packaged executable of an installed release, or a refusal."""
++    target = native.resolve_packaged(root, PACKAGED, PROVENANCE)
++    if "failure" in target:
++        return refusal("policy_checker_" + target["failure"], target["error"])
++    return target
++
++
++def built(root: Path, dev_candidates: list[Path]) -> bool:
++    """Status flag: an installed release has a bound, pinned checker; a checkout has a built candidate."""
++    if installed(root):
++        return "argv" in resolve(root)
++    return any(candidate.is_file() for candidate in dev_candidates)
++
++
++def _unique_object(pairs):
++    obj = dict(pairs)
++    if len(obj) != len(pairs):
++        raise ValueError("duplicate key")
++    return obj
++
++
++def _sorted_strings(items):
++    return (isinstance(items, list) and all(isinstance(item, str) for item in items)
++            and items == sorted(set(items)))
++
++
++def _matches(decision: dict, operation: str, request: dict) -> bool:
++    """Check Rust's response contract and echoed inputs. Only Rust classifies capabilities and paths."""
++    common = {"ok", "checker", "allowed", "safety"}
++    safety = {"default_deny": True, "launches_agents": False, "network_used": False, "writes_files": False}
++    flags = decision.get("safety")
++    allowed = decision.get("allowed")
++    if (decision.get("ok") is not True or decision.get("checker") != "ghoti_policy_checker"
++            or type(allowed) is not bool or not isinstance(flags, dict) or flags.keys() != safety.keys()
++            or any(flags[k] is not value for k, value in safety.items())):
++        return False
++    if operation == "--ownership-input":
++        rows = decision.get("overlaps")
++        count = decision.get("overlap_count")
++        if (decision.keys() != common | {"mode", "wave_id", "overlap_count", "overlaps"}
++                or decision["mode"] != "ownership_check" or not isinstance(decision["wave_id"], str)
++                or decision["wave_id"] != request.get("wave_id", "") or type(count) is not int
++                or not isinstance(rows, list) or count != len(rows) or allowed != (count == 0)):
++            return False
++        return (all(isinstance(row, dict) and row.keys() == {"file", "agents"}
++                    and _sorted_strings(row["agents"]) and len(row["agents"]) >= 2 for row in rows)
++                and _sorted_strings([row["file"] for row in rows]))
++
++    switches = {"dry_run", "live_launch", "requires_human_approval"}
++    if (operation not in ("--input", "--check") or decision.keys() != common | switches | {
++            "policy_version", "plan_id", "decision", "reasons", "blocked_capabilities", "unknown_capabilities"}
++            or decision["policy_version"] != "n6.28a-prototype-v1" or not isinstance(decision["plan_id"], str)
++            or decision["plan_id"] != request.get("plan_id", "")
++            or any(type(decision[k]) is not bool or decision[k] is not request.get(k, False) for k in switches)):
++        return False
++    blocked, unknown = decision["blocked_capabilities"], decision["unknown_capabilities"]
++    if (not _sorted_strings(blocked) or not _sorted_strings(unknown) or set(blocked).intersection(unknown)
++            or (operation == "--check" and (blocked or unknown))):
++        return False
++    reasons = [reason for condition, reason in (
++        (not decision["dry_run"], "dry_run_required"),
++        (decision["live_launch"], "live_launch_requested"),
++        (not decision["requires_human_approval"], "human_approval_not_required_by_plan"),
++        (blocked, "blocked_capability_requested"),
++        (unknown, "unknown_capability_requested"),
++    ) if condition]
++    return (decision["reasons"] == reasons and allowed == (not reasons)
++            and decision["decision"] == ("allow" if allowed else "deny"))
++
++
++def invoke(args: list[str], *, root: Path = REPO_ROOT, timeout: int = 30, executable: Path | None = None) -> dict:
++    """Run the packaged checker with ``args``; its JSON decision, or a structured refusal. Never raises.
++    ``executable`` is a development-only test override."""
++    override = not installed(root) and executable is not None and Path(executable).is_file()
++    target = {"argv": [str(executable)]} if override else resolve(root)
++    if "argv" not in target:
++        return target
++    request = None
++    if args == ["--check"]:
++        request = {"plan_id": "built-in-default-deny-check"}
++    elif len(args) == 2 and args[0] in ("--input", "--ownership-input"):
++        try:
++            request = json.loads((Path(root) / args[1]).read_text(encoding="utf-8"), object_pairs_hook=_unique_object)
++        except (OSError, ValueError, TypeError, RecursionError):
++            return refusal("policy_checker_invocation_failed", "invalid checker input")
++    result = native.run(target["argv"], args, cwd=Path(root), timeout=timeout)
++    if "failure" in result:
++        return refusal("policy_checker_invocation_failed", result["error"])
++    if result["returncode"] != 0:
++        return refusal("policy_checker_invocation_failed",
++                       result["stderr"].strip() or result["stdout"].strip() or f"exit {result['returncode']}")
++    try:
++        decision = json.loads(result["stdout"], object_pairs_hook=_unique_object)
++    except (ValueError, TypeError, RecursionError):
++        decision = None
++    if not isinstance(decision, dict):
++        return refusal("policy_checker_invocation_failed", "checker output is not a JSON object")
++    if not isinstance(request, dict) or not _matches(decision, args[0], request):
++        return refusal("policy_checker_invocation_failed", "invalid or mismatched checker decision")
++    return decision
+diff --git a/03_scripts/computer_use_adapter/ghoti_computer_use_adapter.py b/03_scripts/computer_use_adapter/ghoti_computer_use_adapter.py
+index 9ffc09adbfca85d58e476b63a8f5371b84f4bccc..528259002239ef0129308989e0c4908236abcb16 100644
+--- a/03_scripts/computer_use_adapter/ghoti_computer_use_adapter.py
++++ b/03_scripts/computer_use_adapter/ghoti_computer_use_adapter.py
+@@ -34,2 +34,3 @@
+ import datetime
++import importlib.util
+ import json
+@@ -55,2 +56,7 @@
+ 
++_policy_spec = importlib.util.spec_from_file_location(
++    "ghoti_policy_checker_binary", REPO_ROOT / "03_scripts" / "agent_os" / "policy_checker_binary.py")
++policy_checker_binary = importlib.util.module_from_spec(_policy_spec)
++_policy_spec.loader.exec_module(policy_checker_binary)
++
+ # ------------------------------------------------------------------
+@@ -484,2 +490,4 @@
+         }
++    if policy_checker_binary.installed(REPO_ROOT):
++        return _invoke_packaged_policy_checker(swarm_plan)
+     if not resolved_manifest.is_file():
+@@ -541,2 +549,31 @@
+ 
++def _invoke_packaged_policy_checker(swarm_plan: dict) -> dict:
++    """Installed release (no rust/ dir, no toolchain): the packaged, pinned checker replaces
++    `cargo run`. Same result shape; a refusal is an available=False stub carrying its reason."""
++    tmp_path = None
++    try:
++        with tempfile.NamedTemporaryFile(
++            mode="w", suffix=".json", delete=False, encoding="utf-8"
++        ) as fh:
++            json.dump(swarm_plan, fh)
++            tmp_path = fh.name
++        decision = policy_checker_binary.invoke(["--input", tmp_path], root=REPO_ROOT, timeout=180)
++    except (OSError, ValueError, TypeError) as exc:
++        decision = policy_checker_binary.refusal(
++            "policy_checker_invocation_failed", f"{type(exc).__name__}: {exc}")
++    finally:
++        if tmp_path:
++            try:
++                Path(tmp_path).unlink()
++            except OSError:
++                pass
++    if "reason" in decision:
++        decision.update({"available": False, "source": "rust_packaged_binary",
++                         "note": "packaged policy checker refused: " + decision["reason"]})
++        return decision
++    decision["available"] = True
++    decision["source"] = "rust_packaged_binary"
++    return decision
++
++
+ def _bridge_fields(plan: dict, adapter_status: str, *, run_cargo: bool,
+diff --git a/03_scripts/ghoti_runtime/deployment.py b/03_scripts/ghoti_runtime/deployment.py
+index e6023423744a80edf3751edf1f96cef331394565..2210002a1b6003506562cc79ee5f8e0c11868bfa 100644
+--- a/03_scripts/ghoti_runtime/deployment.py
++++ b/03_scripts/ghoti_runtime/deployment.py
+@@ -19,5 +19,8 @@
+               ".webmanifest", ".txt", ".toml", ".ps1"}
+-# Permit the reviewed plugin manifest, not arbitrary YAML configuration, and the one reviewed prebuilt
+-# Windows executable: the Agent OS guard, pinned by its provenance record and bound by release.json.
+-EXACT_FILES = {"03_scripts/hermes_plugins/ghoti-bridge/plugin.yaml", "03_scripts/agent_os/bin/agent_os_guard.exe"}
++# Permit the reviewed plugin manifest, not arbitrary YAML configuration, and the reviewed prebuilt
++# Windows executables, each pinned by its provenance record and bound by release.json: the Agent OS
++# guard, the policy checker and the computer-use guard.
++EXACT_FILES = {"03_scripts/hermes_plugins/ghoti-bridge/plugin.yaml", "03_scripts/agent_os/bin/agent_os_guard.exe",
++               "03_scripts/agent_os/bin/ghoti_policy_checker.exe",
++               "01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.exe"}
+ 
+diff --git a/03_scripts/ghoti_runtime/native_binary.py b/03_scripts/ghoti_runtime/native_binary.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..ea5099e35a16e1c4a8fbe53bb1b36fbab5789205
+--- /dev/null
++++ b/03_scripts/ghoti_runtime/native_binary.py
+@@ -0,0 +1,80 @@
++"""Packaged prebuilt native executables in an installed Ghoti release.
++
++An installed release (a ``release.json`` beside ``03_scripts``) contains no ``rust/`` directory and no
++toolchain, so a Rust tool can only run there as a committed executable. This module is the shared,
++installed-route half of that: a packaged executable runs only when its bytes equal BOTH its entry in
++``release.json`` and the reviewed pin in its ``<name>.provenance.json``. No environment override,
++development ``rust/target`` directory or Cargo is consulted. Development checkouts never reach this
++module's resolution; each caller keeps its own existing lookup there.
++
++Failures are returned as ``{"failure": kind, "error": text}`` (kind: ``unavailable``,
++``binary_invalid``, ``invocation_failed``); each binary's wrapper turns that into the refusal shape its
++callers already understand. Nothing here raises for a missing, altered, unlaunchable, slow or failing
++executable.
++
++(The Agent OS guard keeps its own resolver, ``03_scripts/agent_os/guard_binary.py``, unchanged.)
++"""
++
++from __future__ import annotations
++
++import hashlib
++import importlib.util
++import json
++from pathlib import Path
++import subprocess
++
++_MAX_RECORD_BYTES = 2_000_000
++_STATE_ROOT = Path(__file__).resolve().parents[1] / "agent_os" / "state_root.py"
++
++
++def installed(root: Path) -> bool:
++    return (Path(root) / "release.json").is_file()
++
++
++def _record(path: Path) -> dict:
++    if not path.is_file() or path.stat().st_size > _MAX_RECORD_BYTES:
++        return {}
++    value = json.loads(path.read_text(encoding="utf-8"))
++    return value if isinstance(value, dict) else {}
++
++
++def failure(kind: str, error: str) -> dict:
++    return {"failure": kind, "error": error[-500:]}
++
++
++def resolve_packaged(root: Path, packaged: str, provenance: str) -> dict:
++    """``{"argv": [...], "route": "release", "sha256": ...}`` for the bound packaged executable, or a failure."""
++    root = Path(root)
++    name = Path(packaged).name
++    try:
++        files = _record(root / "release.json").get("files", {})
++        digest = files.get(packaged) if isinstance(files, dict) else None
++        binary = root / packaged
++        if not digest or not binary.is_file():
++            return failure("unavailable", f"this release does not package {name}")
++        pin = _record(root / provenance).get("sha256")
++        actual = hashlib.sha256(binary.read_bytes()).hexdigest()
++    except (OSError, ValueError) as error:
++        return failure("binary_invalid", f"{type(error).__name__}: {error}")
++    if actual != digest or actual != pin:
++        return failure("binary_invalid", f"packaged {name} {actual} differs from the release manifest or the reviewed pin")
++    return {"argv": [str(binary)], "route": "release", "sha256": actual}
++
++
++def run(argv: list[str], args: list[str], *, cwd: Path, timeout: int) -> dict:
++    """``{"returncode", "stdout", "stderr"}`` or an ``invocation_failed`` failure (cannot launch, timed out)."""
++    try:
++        result = subprocess.run(list(argv) + [str(a) for a in args], cwd=str(cwd), capture_output=True,
++                                encoding="utf-8", timeout=timeout, shell=False, check=False)
++    except (OSError, subprocess.SubprocessError, ValueError) as error:
++        return failure("invocation_failed", f"{type(error).__name__}: {error}")
++    return {"returncode": result.returncode, "stdout": result.stdout, "stderr": result.stderr}
++
++
++def state_dir(root: Path, relative: str) -> Path:
++    """Writable directory for files a packaged executable produces in an installed release: the Agent OS
++    state root (Ghoti's runtime root, never inside the immutable release), mirroring the repository layout."""
++    spec = importlib.util.spec_from_file_location("ghoti_native_binary_state_root", _STATE_ROOT)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module.state_root(Path(root)) / relative
+diff --git a/03_scripts/operator_recipes/ghoti_operator_recipes.py b/03_scripts/operator_recipes/ghoti_operator_recipes.py
+index 41f12f0926428054421863ed485744f7c4948cf5..02ed035cad697fd6fdcdc90d7fa1f7f2510bffe9 100644
+--- a/03_scripts/operator_recipes/ghoti_operator_recipes.py
++++ b/03_scripts/operator_recipes/ghoti_operator_recipes.py
+@@ -26,2 +26,3 @@
+ import argparse
++import importlib.util
+ import json
+@@ -30,2 +31,3 @@
+ import sys
++import tempfile
+ import urllib.request
+@@ -47,2 +49,7 @@
+ ]
++
++_policy_spec = importlib.util.spec_from_file_location(
++    "ghoti_policy_checker_binary", REPO_ROOT / "03_scripts" / "agent_os" / "policy_checker_binary.py")
++policy_checker_binary = importlib.util.module_from_spec(_policy_spec)
++_policy_spec.loader.exec_module(policy_checker_binary)
+ 
+@@ -92,4 +99,5 @@
+     """Invoke the real Rust policy checker if a built binary exists."""
+-    checker = _find_rust_checker()
+-    if checker is None:
++    installed = policy_checker_binary.installed(REPO_ROOT)
++    checker = None if installed else _find_rust_checker()
++    if checker is None and not installed:
+         return None
+@@ -102,4 +110,14 @@
+     }
+-    # Plan file lives in repo-local gitignored runtime_data and is simply
+-    # overwritten on each run (never deleted, never moved).
++    if installed:
++        # Installed release: only the packaged, pinned checker, with its input in the runtime mirror
++        # (the release is immutable); any failure is a structured refusal, never the Python mirror.
++        try:
++            data_dir = policy_checker_binary.native.state_dir(REPO_ROOT, "01_projects/dashboard_mvp/runtime_data")
++            data_dir.mkdir(parents=True, exist_ok=True)
++            with tempfile.TemporaryDirectory(dir=data_dir) as work:
++                plan_file = Path(work) / "operator_recipe_policy_plan.json"
++                plan_file.write_text(json.dumps(plan, indent=2), encoding="utf-8")
++                return policy_checker_binary.invoke(["--input", str(plan_file)], root=REPO_ROOT)
++        except (OSError, ValueError, TypeError) as error:
++            return policy_checker_binary.refusal("policy_checker_invocation_failed", f"{type(error).__name__}: {error}")
+     plan_file = RUNTIME_DATA_DIR / "operator_recipe_policy_plan.json"
+@@ -151,7 +169,10 @@
+     """Check a recipe's requested capabilities; deny-by-default either way."""
+-    rust_available = _find_rust_checker() is not None
++    installed = policy_checker_binary.installed(REPO_ROOT)
++    rust_available = installed or _find_rust_checker() is not None
+     decision = _rust_policy_check(recipe_id, capabilities) if rust_available else None
+     rust_used = decision is not None
+-    if decision is None:
++    if decision is None and not installed:
+         decision = _python_policy_check(recipe_id, capabilities)
++    elif not isinstance(decision, dict) or type(decision.get("allowed")) is not bool:
++        decision = policy_checker_binary.refusal("policy_checker_invocation_failed")
+     denied = sorted(set(
+@@ -167,3 +188,4 @@
+         "policy_version": decision.get("policy_version", "unknown"),
+-        "policy_check_passed": bool(decision.get("allowed")),
++        "policy_check_passed": (decision.get("ok") is True and decision.get("allowed") is True
++                                and decision.get("decision") == "allow"),
+         "decision": decision.get("decision", "deny"),
+@@ -734,3 +756,3 @@
+     policy = check_recipe_policy(recipe_id, spec["capabilities"])
+-    if not policy["policy_check_passed"]:
++    if policy.get("policy_check_passed") is not True:
+         return {"ok": False, "recipe_id": recipe_id, "mode": "policy_denied",
