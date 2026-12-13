@@ -46,19 +46,12 @@ RUST_GUARD = REPO_ROOT / "rust" / "target" / "release" / (
 )
 TEMPLATE_DIR = REPO_ROOT / "14_context" / "mcp_connectors" / "config_templates"
 SKILLS_REGISTRY = REPO_ROOT / "14_context" / "tool_stack" / "skills_registry.json"
-STATUS_MD = REPO_ROOT / "14_context" / "operator_reports" / "generated" / "acceleration_stack_status.md"
-STATUS_JSON = REPO_ROOT / "14_context" / "operator_reports" / "generated" / "acceleration_stack_status.json"
+STATUS_MD = install_safe_tools.STATUS_MD
+STATUS_JSON = install_safe_tools.STATUS_JSON
 
 
 def _now() -> str:
     return datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-
-
-def _load_registry() -> dict:
-    try:
-        return json.loads(REGISTRY.read_text(encoding="utf-8"))
-    except Exception:
-        return {"tools": []}
 
 
 def _unique_object(pairs: list) -> dict:
@@ -66,6 +59,51 @@ def _unique_object(pairs: list) -> dict:
     if len(obj) != len(pairs):
         raise ValueError("duplicate JSON key")
     return obj
+
+
+def _read_registry(path: Path, schema: str) -> dict:
+    def reject_constant(value: str) -> None:
+        raise ValueError("non-finite registry number")
+
+    if not path.is_file() or path.resolve(strict=True) != path:
+        raise ValueError("invalid registry path")
+    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_object,
+                      parse_constant=reject_constant)
+    if not isinstance(data, dict) or data.get("schema") != schema:
+        raise ValueError("invalid registry schema")
+    return data
+
+
+def _skill_count() -> int:
+    data = _read_registry(SKILLS_REGISTRY, "ghoti_skills_registry/1")
+    agents, safety = data.get("agents"), data.get("safety")
+    if (data.get("ok") is not True or not isinstance(agents, dict) or not agents
+            or type(data.get("agent_count")) is not int or data["agent_count"] != len(agents)
+            or not isinstance(safety, dict) or safety.get("writes_user_global_skills") is not False
+            or safety.get("secrets") is not False):
+        raise ValueError("invalid skills registry metadata")
+    total = 0
+    for agent, records in agents.items():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]*", agent) or not isinstance(records, list) or not records:
+            raise ValueError("invalid agent skills")
+        ids = set()
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError("invalid skill record")
+            skill_id = record.get("id")
+            manual = record.get("manual_required")
+            status = "manual_install_documented" if manual else "available_in_repo_workflow"
+            if (not isinstance(skill_id, str)
+                    or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*", skill_id)
+                    or skill_id in ids or record.get("agent") != agent or record.get("enabled") is not False
+                    or type(manual) is not bool or record.get("status") != status
+                    or not isinstance(record.get("next_action"), str) or not record["next_action"].strip()):
+                raise ValueError("invalid skill record")
+            ids.add(skill_id)
+        total += len(records)
+    if type(data.get("skill_count")) is not int or data["skill_count"] != total:
+        raise ValueError("invalid skill count")
+    return total
 
 
 def _template_evidence() -> tuple[int, bool]:
@@ -142,6 +180,15 @@ def _run_rust_guard(sha256: str | None, dry_run: bool) -> dict:
 
 
 def _validate(payload: dict, guard_sha256: str | None = None, dry_run: bool = False) -> dict:
+    payload["generated_at"] = _now()
+    try:
+        skills = _skill_count()
+        counts = _registry_counts()
+    except (OSError, ValueError, RuntimeError):
+        payload.update(ok=False, error="Invalid or unreadable skills or tool registry")
+        return payload
+    if payload["action"] == "status":
+        payload.update(counts, skills_registered=skills)
     ready, disabled = _template_evidence()
     guard = _run_rust_guard(guard_sha256, dry_run)
     payload["mcp_templates_ready"] = ready
@@ -149,7 +196,6 @@ def _validate(payload: dict, guard_sha256: str | None = None, dry_run: bool = Fa
     payload["rust_tool_stack_guard"] = guard["status"]
     payload["rust_guard_detail"] = guard
     payload["ok"] = payload["ok"] and disabled and guard["status"] in ("available", "not_requested", "skipped_dry_run")
-    payload["generated_at"] = _now()
     return payload
 
 
@@ -163,8 +209,11 @@ def cmd_install_safe(apply: bool, *, write: bool = False) -> dict:
     payload = install_safe_tools.plan(apply=apply)
     payload["safety"].update(check_tool_stack.AUDIT_STATE, live_account_actions=False)
     _validate(payload)
-    if write:
-        payload["snapshot"] = install_safe_tools.write_installed_snapshot()
+    if write and payload["ok"]:
+        try:
+            payload["snapshot"] = install_safe_tools.write_installed_snapshot()
+        except (OSError, ValueError):
+            payload.update(ok=False, error="Cannot safely write installed tools snapshot")
     return payload
 
 
@@ -194,33 +243,31 @@ def cmd_repo_intake(repo: str | None, apply: bool) -> dict:
     return payload
 
 
-def _registry_counts(reg: dict) -> dict:
-    tools = reg.get("tools", [])
-    by_priority = {}
-    for t in tools:
-        by_priority[t.get("priority", "?")] = by_priority.get(t.get("priority", "?"), 0) + 1
+def _registry_counts() -> dict:
+    tools = _read_registry(REGISTRY, "ghoti_tool_registry/1").get("tools")
+    if not isinstance(tools, list) or not tools:
+        raise ValueError("missing tool records")
+    priorities = dict.fromkeys(("P0", "P1", "P2", "defer", "reject"), 0)
+    for tool in tools:
+        if (not isinstance(tool, dict) or not isinstance(tool.get("priority"), str)
+                or tool["priority"] not in priorities or type(tool.get("source_needed")) is not bool
+                or any(not isinstance(tool.get(key), str) or not tool[key].strip()
+                       for key in ("id", "status", "implementation_type"))):
+            raise ValueError("invalid tool record")
+        priorities[tool["priority"]] += 1
     return {
-        "total": len(tools),
-        "P0": by_priority.get("P0", 0), "P1": by_priority.get("P1", 0),
-        "P2": by_priority.get("P2", 0), "defer": by_priority.get("defer", 0),
-        "reject": by_priority.get("reject", 0),
-        "source_needed": sum(1 for t in tools if t.get("source_needed")),
+        "registry_total": len(tools),
+        "priority_counts": priorities,
+        "source_needed_count": sum(t["source_needed"] for t in tools),
+        "manual_setup_required_count": sum(t["status"] in ("needs_source", "candidate") or t["source_needed"]
+                                           for t in tools),
+        "blocked_rejected_count": priorities["reject"],
+        "repo_intake_queue_count": sum(t["implementation_type"] == "inspect_first" for t in tools),
     }
 
 
 def cmd_status(write: bool = False, *, guard_sha256: str | None = None, dry_run: bool = False) -> dict:
     detected = check_tool_stack.check_local_basics()
-    reg = _load_registry()
-    counts = _registry_counts(reg)
-    skills_ready = 0
-    if SKILLS_REGISTRY.is_file():
-        try:
-            skills_ready = json.loads(SKILLS_REGISTRY.read_text(encoding="utf-8")).get("skill_count", 0)
-        except Exception:
-            skills_ready = 0
-    manual_required = sum(1 for t in reg.get("tools", [])
-                          if t.get("status") in ("needs_source", "candidate")
-                          or t.get("source_needed"))
     payload = {
         "ok": detected["ok"],
         "action": "status",
@@ -229,30 +276,18 @@ def cmd_status(write: bool = False, *, guard_sha256: str | None = None, dry_run:
         "installed_count": detected["present_count"],
         "missing_tools": detected["missing"],
         "missing_count": detected["missing_count"],
-        "skills_registered": skills_ready,
-        "registry_total": counts["total"],
-        "priority_counts": {k: counts[k] for k in ("P0", "P1", "P2", "defer", "reject")},
-        "source_needed_count": counts["source_needed"],
-        "manual_setup_required_count": manual_required,
-        "blocked_rejected_count": counts["reject"],
-        "repo_intake_queue_count": _intake_queue_count(),
         "safety": detected["safety"],
     }
     _validate(payload, guard_sha256, dry_run)
-    if write and not dry_run:
-        _write_status(payload)
+    if write and not dry_run and "error" not in payload:
+        try:
+            _write_status(payload)
+        except (OSError, ValueError):
+            payload.update(ok=False, error="Cannot safely write status snapshots")
     return payload
 
 
-def _intake_queue_count() -> int:
-    reg = _load_registry()
-    return sum(1 for t in reg.get("tools", [])
-               if t.get("implementation_type") == "inspect_first")
-
-
 def _write_status(payload: dict) -> None:
-    STATUS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    STATUS_JSON.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     lines = [
         "# Ghoti Acceleration Stack - Status", "",
         "Generated: %s" % payload["generated_at"], "",
@@ -273,7 +308,10 @@ def _write_status(payload: dict) -> None:
         "- Repo intake queue (inspect_first): %d" % payload["repo_intake_queue_count"],
         "", "Tool versions, installed tool safety, account state and repository secret status are unknown.", "",
     ]
-    STATUS_MD.write_text("\n".join(lines), encoding="utf-8")
+    install_safe_tools.write_snapshots({
+        STATUS_JSON: json.dumps(payload, indent=2, allow_nan=False) + "\n",
+        STATUS_MD: "\n".join(lines),
+    })
 
 
 def main(argv: list[str] | None = None) -> int:

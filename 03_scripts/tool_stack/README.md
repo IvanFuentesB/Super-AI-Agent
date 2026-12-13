@@ -24,6 +24,11 @@ python 03_scripts/tool_stack/ghoti_tool_stack.py --repo-intake example/repo --dr
   including literal `enabled: false` and `manual_setup_required: true`.
   Missing, unreadable, malformed, duplicate-key, changed or extra JSON files
   fail the check. `mcp_templates_ready` counts verified templates.
+- The CLI checks the shipped registry schemas and the tool fields used in
+  status totals. Each agent needs a nonempty skill list with distinct IDs
+  and matching agent names. `agent_count` and `skill_count` must be integers
+  matching the actual agent and record counts. Invalid registry input returns
+  `ok: false` and exit code 1 before snapshot writes.
 - Guard status defaults to `not_requested`. To opt in, pass
   `--guard-sha256 SHA256` to `--status` or `--check` with the independently
   verified 64-character hexadecimal hash of `rust/target/release/tool_stack_guard` (Windows
@@ -43,6 +48,13 @@ python 03_scripts/tool_stack/ghoti_tool_stack.py --repo-intake example/repo --dr
 - `--status --write-snapshot` writes the acceleration status JSON and Markdown.
   `--install-safe --write-snapshot` writes `14_context/tool_stack/installed_tools.json`.
   Install planning gives manual hints even with `--apply`.
+- Both status formats are rendered before writing. The writer checks every
+  destination and its parents under the repository root before creating
+  temporary files. It rejects redirected paths, reparse points, symlinks,
+  hardlinks, nonregular targets and read-only files. On Windows it checks
+  for open handles that deny replacement. The checks run again before the
+  first replacement. Each replacement is atomic within its own directory.
+  A crash or a new lock between replacements can still split the pair.
 - `--write-mcp-templates` writes disabled templates with environment variable
   names. `--write-skills-templates` writes the repo-local skills registry.
 - `--repo-intake example/repo` previews the target. Adding `--apply` requests

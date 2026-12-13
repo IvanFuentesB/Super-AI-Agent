@@ -10,7 +10,10 @@ never installed here - presence is only reported.
 from __future__ import annotations
 
 import json
+import os
+import stat
 import sys
+import tempfile
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -18,6 +21,10 @@ import check_tool_stack  # noqa: E402
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 INSTALLED = REPO_ROOT / "14_context" / "tool_stack" / "installed_tools.json"
+STATUS_DIR = REPO_ROOT / "14_context" / "operator_reports" / "generated"
+STATUS_JSON = STATUS_DIR / "acceleration_stack_status.json"
+STATUS_MD = STATUS_DIR / "acceleration_stack_status.md"
+_SNAPSHOT_TARGETS = ({INSTALLED}, {STATUS_JSON, STATUS_MD})
 
 # Documented manual install hints per OS family. We report these; we do not run
 # them automatically (winget/choco/apt invocations are left to the human).
@@ -66,14 +73,68 @@ def plan(apply: bool = False) -> dict:
     return payload
 
 
+def _check_replaceable(path: Path, info: os.stat_result) -> None:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError("expected a regular snapshot file with one link")
+    if not info.st_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH) or not os.access(path, os.W_OK):
+        raise PermissionError("read-only snapshot")
+    if os.name == "nt":
+        import _winapi
+
+        # A reader can permit writes but deny the DELETE access needed by os.replace.
+        delete_access = 0x00010000
+        share_read_write_delete = 0x7
+        open_reparse_point = 0x00200000
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_WRITE | delete_access,
+                                    share_read_write_delete, 0, _winapi.OPEN_EXISTING, open_reparse_point, 0)
+        _winapi.CloseHandle(handle)
+
+
+def write_snapshots(contents: dict[Path, str]) -> None:
+    """Preflight the whole request, then replace each file from its own directory."""
+    if set(contents) not in _SNAPSHOT_TARGETS:
+        raise ValueError("unexpected snapshot destination")
+    folder = next(iter(contents)).parent
+    parents = [p for p in reversed(folder.parents) if p.is_relative_to(REPO_ROOT)]
+
+    def preflight() -> None:
+        for path in (*parents, folder, *contents):
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("snapshot reparse point")
+            if path in contents:
+                _check_replaceable(path, info)
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("invalid snapshot parent")
+
+    preflight()
+    encoded = {path: text.encode("utf-8") for path, text in contents.items()}
+    folder.mkdir(parents=True, exist_ok=True)
+    pending = {}
+    try:
+        for path, body in encoded.items():
+            with tempfile.NamedTemporaryFile(dir=folder, delete=False) as output:
+                pending[path] = Path(output.name)
+                output.write(body)
+        preflight()
+        for path in contents:
+            os.replace(pending[path], path)
+            del pending[path]
+    finally:
+        for path in pending.values():
+            path.unlink(missing_ok=True)
+
+
 def write_installed_snapshot() -> str:
     detected = check_tool_stack.check_local_basics()
-    INSTALLED.parent.mkdir(parents=True, exist_ok=True)
     snapshot = {"schema": "ghoti_installed_tools/1",
                 "tools": detected["tools"], "present": detected["present"],
                 "missing": detected["missing"],
                 "safety": {"installs_performed": False}}
-    INSTALLED.write_text(json.dumps(snapshot, indent=2) + "\n", encoding="utf-8")
+    write_snapshots({INSTALLED: json.dumps(snapshot, indent=2) + "\n"})
     return INSTALLED.relative_to(REPO_ROOT).as_posix()
 
 

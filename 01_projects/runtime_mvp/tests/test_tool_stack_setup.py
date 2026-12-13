@@ -13,11 +13,13 @@ import io
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -150,9 +152,13 @@ class TestCli(CliFixture):
                 self.assertEqual(self.inventory(), before)
 
     def test_explicit_snapshots_only_write_in_fixture(self):
-        self.assertEqual(self.run_cli("--status", "--write-snapshot")[0], 0)
+        code, result = self.run_cli("--status", "--write-snapshot")
+        self.assertEqual(code, 0)
         self.assertTrue(self.cli.STATUS_MD.is_file())
         self.assertTrue(self.cli.STATUS_JSON.is_file())
+        self.assertEqual(result["skills_registered"], 44)
+        self.assertIn("Skills registered: 44", self.cli.STATUS_MD.read_text(encoding="utf-8"))
+        self.assertEqual(json.loads(self.cli.STATUS_JSON.read_bytes()), result)
         self.assertEqual(self.run_cli("--install-safe", "--write-snapshot")[0], 0)
         self.assertTrue(self.cli.install_safe_tools.INSTALLED.is_file())
         self.process.assert_not_called()
@@ -200,6 +206,164 @@ class TestCli(CliFixture):
         self.assertFalse(payload["safety"]["all_mcp_templates_disabled"])
         self.assertIn("verified disabled: False", self.cli.STATUS_MD.read_text(encoding="utf-8"))
         self.process.assert_not_called()
+
+
+class TestSnapshotValidation(CliFixture):
+    def setUp(self):
+        super().setUp()
+        self.installed = self.cli.install_safe_tools.INSTALLED
+        self.outputs = (self.cli.STATUS_JSON, self.cli.STATUS_MD, self.installed)
+        for path in self.outputs:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"previous snapshot")
+
+    def assert_rejected_without_writes(self, action="--status"):
+        before = self.inventory()
+        code, payload = self.run_cli(action, "--write-snapshot")
+        self.assertEqual(code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(payload["error"])
+        self.assertEqual(self.inventory(), before)
+        self.process.assert_not_called()
+
+    def test_skill_counts_require_consistent_integer_metadata(self):
+        path = self.cli.SKILLS_REGISTRY
+        data = json.loads(path.read_bytes())
+        self.assertEqual(sum(map(len, data["agents"].values())), 44)
+        for key in ("skill_count", "agent_count"):
+            for value in (None, str(data[key]), data[key] + 1, float(data[key]), True):
+                with self.subTest(field=key, value=value):
+                    changed = dict(data)
+                    if value is None:
+                        del changed[key]
+                    else:
+                        changed[key] = value
+                    path.write_text(json.dumps(changed), encoding="utf-8")
+                    self.assert_rejected_without_writes()
+
+    def test_skill_arrays_and_ids_are_validated_before_counting(self):
+        path = self.cli.SKILLS_REGISTRY
+        data = json.loads(path.read_bytes())
+        item = data["agents"]["codex"][0]
+        data.update(agents={"codex": [item]}, skill_count=1, agent_count=1)
+        path.write_text(json.dumps(data), encoding="utf-8")
+        self.assertEqual(self.run_cli("--status")[1]["skills_registered"], 1)
+        for key, value in (("schema", "wrong"), ("ok", False), ("agent_count", True), ("skill_count", True)):
+            with self.subTest(key=key):
+                path.write_text(json.dumps({**data, key: value}), encoding="utf-8")
+                self.assert_rejected_without_writes()
+        for items in ([], {}, [None], [{}], [{**item, "id": " "}], [{**item, "id": 1}],
+                      [{**item, "id": "../escape"}], [{**item, "agent": "other"}],
+                      [{**item, "enabled": True}], [item, item]):
+            with self.subTest(items=items):
+                changed = {**data, "agents": {"codex": items}, "skill_count": len(items)}
+                path.write_text(json.dumps(changed), encoding="utf-8")
+                self.assert_rejected_without_writes()
+
+    def test_bad_registry_inputs_return_json_and_preserve_both_reports(self):
+        for path in (self.cli.SKILLS_REGISTRY, self.cli.REGISTRY):
+            original = path.read_bytes()
+            path.unlink()
+            with self.subTest(registry=path.name, case="missing"):
+                self.assert_rejected_without_writes()
+            for bad in (b"{", b"[]", b"\xff", b'{"tools":[null]}', b'{"tools":[{"priority":[]}]}',
+                        b'{"extra":NaN,' + original[1:], b'{"schema":"wrong",' + original[1:]):
+                with self.subTest(registry=path.name, case=bad):
+                    path.write_bytes(bad)
+                    self.assert_rejected_without_writes()
+            path.write_bytes(original)
+        tools = json.loads(self.cli.REGISTRY.read_bytes())
+        tools["tools"][0]["priority"] = []
+        self.cli.REGISTRY.write_text(json.dumps(tools), encoding="utf-8")
+        for action in ("--status", "--check", "--install-safe"):
+            with self.subTest(action=action):
+                self.assert_rejected_without_writes(action)
+
+    def test_hardlinked_outputs_reject_the_whole_write(self):
+        for target in self.outputs:
+            with self.subTest(target=target.name):
+                alias = self.root / "fixture-alias"
+                alias.hardlink_to(target)
+                try:
+                    self.assertEqual(target.stat().st_nlink, 2)
+                    self.assert_rejected_without_writes("--install-safe" if target == self.installed else "--status")
+                    self.assertEqual(alias.read_bytes(), b"previous snapshot")
+                finally:
+                    alias.unlink()
+
+    def test_directory_and_redirected_destinations_are_rejected_before_json(self):
+        redirected = self.root / "other" / self.cli.STATUS_MD.name
+        with patch.object(self.cli, "STATUS_MD", redirected):
+            self.assert_rejected_without_writes()
+        with patch.object(self.cli.install_safe_tools, "INSTALLED", self.root / self.installed.name):
+            self.assert_rejected_without_writes("--install-safe")
+        self.cli.STATUS_MD.unlink()
+        self.cli.STATUS_MD.mkdir()
+        self.assert_rejected_without_writes()
+
+    def test_read_only_outputs_are_rejected_before_staging(self):
+        for target in self.outputs:
+            with self.subTest(target=target.name):
+                mode = target.stat().st_mode
+                target.chmod(stat.S_IREAD)
+                try:
+                    with patch.object(tempfile, "NamedTemporaryFile", wraps=tempfile.NamedTemporaryFile) as create:
+                        self.assert_rejected_without_writes("--install-safe" if target == self.installed else "--status")
+                        create.assert_not_called()
+                finally:
+                    target.chmod(mode)
+
+    @unittest.skipUnless(os.name == "nt", "Windows delete sharing")
+    def test_open_markdown_reader_blocks_both_reports_before_staging(self):
+        with self.cli.STATUS_MD.open("rb") as reader:
+            with patch.object(tempfile, "NamedTemporaryFile", wraps=tempfile.NamedTemporaryFile) as create:
+                self.assert_rejected_without_writes()
+                create.assert_not_called()
+            self.assertEqual(reader.read(), b"previous snapshot")
+        self.assertEqual(self.run_cli("--status", "--write-snapshot")[0], 0)
+
+    def test_second_staging_failure_preserves_both_files_and_cleans_up(self):
+        create = tempfile.NamedTemporaryFile
+        before = self.inventory()
+
+        def fail_second(**kwargs):
+            if staged.call_count == 2:
+                raise OSError("fixture")
+            return create(**kwargs)
+
+        with patch.object(tempfile, "NamedTemporaryFile", side_effect=fail_second) as staged:
+            code, result = self.run_cli("--status", "--write-snapshot")
+        self.assertEqual(staged.call_count, 2)
+        self.assertEqual(code, 1)
+        self.assertFalse(result["ok"])
+        self.assertEqual(self.inventory().keys(), before.keys())
+        for path in self.outputs:
+            self.assertEqual(path.read_bytes(), b"previous snapshot")
+
+    def test_all_snapshots_replace_existing_files_from_the_same_directory(self):
+        with patch.object(os, "replace", wraps=os.replace) as replace:
+            for action in ("--status", "--install-safe"):
+                self.assertEqual(self.run_cli(action, "--write-snapshot")[0], 0)
+        self.assertEqual(replace.call_count, 3)
+        self.assertEqual({call.args[1] for call in replace.call_args_list}, set(self.outputs))
+        for call in replace.call_args_list:
+            source, target = call.args
+            self.assertEqual(source.parent, target.parent)
+            self.assertFalse(source.exists())
+            self.assertNotEqual(target.read_bytes(), b"previous snapshot")
+
+    def test_symlink_and_reparse_metadata_are_rejected_without_traversal(self):
+        original = Path.lstat
+        for target, mode, attributes in ((self.cli.STATUS_MD, stat.S_IFLNK, 0),
+                                         (self.cli.STATUS_JSON.parent, stat.S_IFDIR, stat.FILE_ATTRIBUTE_REPARSE_POINT),
+                                         (self.installed, stat.S_IFREG, stat.FILE_ATTRIBUTE_REPARSE_POINT)):
+            def fixture_lstat(path):
+                if path == target:
+                    return SimpleNamespace(st_mode=mode, st_file_attributes=attributes, st_nlink=1)
+                return original(path)
+
+            with self.subTest(target=target.name), patch.object(Path, "lstat", fixture_lstat):
+                self.assert_rejected_without_writes("--install-safe" if target == self.installed else "--status")
 
 
 class TestMcpTemplates(unittest.TestCase):

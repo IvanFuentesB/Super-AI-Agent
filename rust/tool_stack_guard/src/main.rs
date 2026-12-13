@@ -262,10 +262,67 @@ fn check_kind(path: &Path, directory: bool) -> Result<(), String> {
     Ok(())
 }
 
+// Keep the evidence unambiguous. A plain Value silently discards earlier
+// entries when two JSON keys decode to the same name.
+struct CheckedValue(Value);
+
+impl<'de> serde::Deserialize<'de> for CheckedValue {
+    fn deserialize<D: serde::Deserializer<'de>>(decoder: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CheckedValue;
+
+            fn expecting(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
+                out.write_str("JSON without duplicate keys")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<CheckedValue, A::Error> {
+                let mut fields = serde_json::Map::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if fields.contains_key(&key) {
+                        return Err(serde::de::Error::custom("duplicate JSON key"));
+                    }
+                    fields.insert(key, map.next_value::<CheckedValue>()?.0);
+                }
+                Ok(CheckedValue(Value::Object(fields)))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<CheckedValue, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element::<CheckedValue>()? {
+                    items.push(item.0);
+                }
+                Ok(CheckedValue(Value::Array(items)))
+            }
+
+            fn visit_unit<E>(self) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(Value::Null))
+            }
+            fn visit_str<E>(self, value: &str) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(value.into()))
+            }
+            fn visit_bool<E>(self, value: bool) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(value.into()))
+            }
+            fn visit_i64<E>(self, value: i64) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(value.into()))
+            }
+            fn visit_u64<E>(self, value: u64) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(value.into()))
+            }
+            fn visit_f64<E>(self, value: f64) -> Result<CheckedValue, E> {
+                Ok(CheckedValue(value.into()))
+            }
+        }
+        decoder.deserialize_any(Visitor)
+    }
+}
+
 fn load(path: &Path) -> Result<Value, String> {
     check_kind(path, false)?;
     let body = fs::read_to_string(path).map_err(|e| format!("cannot read input ({})", e.kind()))?;
-    serde_json::from_str(&body)
+    serde_json::from_str::<CheckedValue>(&body)
+        .map(|checked| checked.0)
         .map_err(|e| format!("malformed JSON at line {}, column {}", e.line(), e.column()))
 }
 
@@ -376,6 +433,13 @@ fn run(args: &[String]) -> i32 {
     if let Some(p) = &skills {
         match load(Path::new(p)) {
             Ok(v) => {
+                // The CLI consumes a complete registry, not a single agent fragment.
+                for field in ["agent_count", "skill_count"] {
+                    if v.get(field).is_none() {
+                        findings.push(finding("blocker", "skills_count", "skills_registry",
+                            format!("missing {field}")));
+                    }
+                }
                 validate_skills(&v, &mut findings);
                 fingerprints.insert("skills".to_string(), fingerprint(&v));
             }
@@ -586,5 +650,19 @@ mod tests {
         assert_ne!(partial, 0);
         assert_eq!(complete, 0);
         assert_ne!(mismatched, 0);
+    }
+
+    #[test]
+    fn ambiguous_json_is_rejected_before_it_can_be_fingerprinted() {
+        for input in [
+            r#"{"enabled":true,"enabled":false}"#,
+            r#"{"all_disabled":false,"\u0061ll_disabled":true}"#,
+            r#"{"agents":{"role":[{"enabled":true,"enabled":false}]}}"#,
+        ] {
+            assert!(serde_json::from_str::<CheckedValue>(input).is_err());
+        }
+        let input = r#"{"items":[true,false,null,"ok",-1,3,2.5]}"#;
+        let parsed = serde_json::from_str::<CheckedValue>(input).unwrap();
+        assert_eq!(parsed.0, serde_json::from_str::<Value>(input).unwrap());
     }
 }
