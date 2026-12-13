@@ -75,5 +75,99 @@
         "postimage_git_blob": "f4443fc5723a2fdb39d26a8a04bd12fbf7646891"
       }
     ]
+  },
+  "native_followup": {
+    "parent": "1857a604bd8a0d177dc87c2c53fc5a3fba53e268",
+    "source": "460ce4e4201b6512daf1f29597ab114b618595df",
+    "checker_build_source": "2281f8e7d76f0d68bee641d73a2628ba494e2b36",
+    "patch": "native-guards.patch",
+    "sha256": "1c06b3387fed5efe17fea0184a4cf17ada96cb8f10797519080ddf502fb7e2a6",
+    "files": [
+      {
+        "path": "01_projects/ghoti_os_app/cu_guard_binary.py",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "52e9eca159bbdeebb9bbbae7585a35d2ea3a5565"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/ghoti_cu.py",
+        "preimage_git_blob": "e39ff34e1d24a5c4f9daf3db7344e8b4ddc314e1",
+        "postimage_git_blob": "cf91063992b35bfda1b6b106666c3b98504ad1ed"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/guard/bin/.gitattributes",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "d56ed48a1ab03edf2a3b43fdf934546982c48940"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.provenance.json",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "441a7787b6b6784ff339b84190e1c8de30d6c7bb"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/orchestration_core/modules/computer_use_module.py",
+        "preimage_git_blob": "7e637374e3cd5ac8f3dd9d98c495b5637db45911",
+        "postimage_git_blob": "4e79feb38f8cc68f956da2f0f7a4387c68051e1c"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/post_manager/post_queue.py",
+        "preimage_git_blob": "46e02b17226c9b926645c57e2b64316e45b7150f",
+        "postimage_git_blob": "e6f91f2d745eceeb353ba4e4b6bfb0159c91042d"
+      },
+      {
+        "path": "01_projects/ghoti_os_app/real_computer_use/real_cu.py",
+        "preimage_git_blob": "fa7ed68606640300479dc9ba4cb84b9db10d2cd4",
+        "postimage_git_blob": "1eddbb8870ee69ccb01947a60f0bef2cb242cf2e"
+      },
+      {
+        "path": "01_projects/runtime_mvp/tests/test_native_guards_release_binary.py",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "6e9d08722aedd4e368ff7cc1c1f4f1eeb2c1f3f0"
+      },
+      {
+        "path": "03_scripts/agent_os/bin/.gitattributes",
+        "preimage_git_blob": "7e162ab0bac60b9081febd86c07132e3db52c6f4",
+        "postimage_git_blob": "4f58520ebde4a8978a594c4cbdfde0ae57adf7be"
+      },
+      {
+        "path": "03_scripts/agent_os/bin/ghoti_policy_checker.provenance.json",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "54a5f1b9c145b5bd5f408266afbab981a5c5bdef"
+      },
+      {
+        "path": "03_scripts/agent_os/ghoti_agent_os.py",
+        "preimage_git_blob": "9f8eb62a81d4b31c132124ef697fba749131e2e1",
+        "postimage_git_blob": "e49ccb810d7ee0227ab3757443264b4243916d56"
+      },
+      {
+        "path": "03_scripts/agent_os/policy_checker_binary.py",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "465b81e7f6805545eb992a6aa6f0951ef08ded7a"
+      },
+      {
+        "path": "03_scripts/computer_use_adapter/ghoti_computer_use_adapter.py",
+        "preimage_git_blob": "9ffc09adbfca85d58e476b63a8f5371b84f4bccc",
+        "postimage_git_blob": "528259002239ef0129308989e0c4908236abcb16"
+      },
+      {
+        "path": "03_scripts/ghoti_runtime/deployment.py",
+        "preimage_git_blob": "e6023423744a80edf3751edf1f96cef331394565",
+        "postimage_git_blob": "2210002a1b6003506562cc79ee5f8e0c11868bfa"
+      },
+      {
+        "path": "03_scripts/ghoti_runtime/native_binary.py",
+        "preimage_git_blob": null,
+        "postimage_git_blob": "ea5099e35a16e1c4a8fbe53bb1b36fbab5789205"
+      },
+      {
+        "path": "03_scripts/operator_recipes/ghoti_operator_recipes.py",
+        "preimage_git_blob": "41f12f0926428054421863ed485744f7c4948cf5",
+        "postimage_git_blob": "02ed035cad697fd6fdcdc90d7fa1f7f2510bffe9"
+      }
+    ],
+    "excluded_executables_sha256": {
+      "03_scripts/agent_os/bin/ghoti_policy_checker.exe": "19cfcf146a1ec3dd650bf2093bbac07d1f840c9ff42cf0f494ab88c1bd2bc97c",
+      "01_projects/ghoti_os_app/guard/bin/ghoti_cu_guard.exe": "3fc39356c4d4dc19a5677672a944a026e5e29a2c2f449c1061d1a2cb85039307"
+    },
+    "supersedes": "5b65bf9f870cc7ca91609736674393453ff44417"
   }
 }
